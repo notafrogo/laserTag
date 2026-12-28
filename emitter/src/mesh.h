@@ -1,58 +1,63 @@
 #ifndef MESH_H
 #define MESH_H
 
-#include "protocol.h"
+/* The gun's side of mesh v2: Coded PHY radio, timers and locking around the
+ * protocol in common/src/mesh_core.c. Every function here is safe to call
+ * from any thread. */
+
+#include "mesh_core.h"
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <stdint.h>
 
-void mesh_init(void);
-void mesh_set_identity(uint8_t player_id, uint8_t team_id);
-void mesh_set_phone_conn(struct bt_conn *conn);
+/* Called on the system workqueue with the mesh lock held. Keep them short and
+ * never wait in one; calling back into mesh_* is allowed. get_local_state can
+ * also be called from the thread that called into mesh_*. */
+struct mesh_app_callbacks {
+    void (*get_local_state)(struct mesh_local_state *out);
+    /* Joiner: the host gave this gun a player ID and team. */
+    void (*player_assigned)(uint8_t player_id, uint8_t team_id);
+    /* Joiner: the host started the match. cfg has the CMD_BROADCAST_GAME_CFG layout. */
+    void (*game_start)(const uint8_t *cfg, uint16_t len);
+    /* The host ended the match. */
+    void (*game_end)(uint8_t reason, uint8_t winning_team);
+    /* An enemy reported that this gun's player killed them. */
+    void (*kill_confirmed)(uint8_t victim_id);
+};
+
+void mesh_init(const struct mesh_app_callbacks *callbacks);
+/* Call once after bt_enable: creates the advertising set and starts listening. */
+int mesh_radio_start(void);
+
+/* The scanner is shared with vest discovery, which pauses it while connecting.
+ * Starting it again also picks how much time goes to the vest search, so call
+ * this whenever the vest link comes up or goes down. */
 void mesh_start_scanner(void);
 void mesh_stop_scanner(void);
+/* Feed every scan result here; anything that isn't a mesh frame is ignored. */
+void mesh_on_scan(const struct bt_le_scan_recv_info *info, struct net_buf_simple *buf);
 
-/* Raw broadcast (for CMD_BROADCAST_CODED_PHY from phone) */
+/* Lobby */
+void mesh_lobby_host(uint32_t lobby_code, uint8_t game_mode, uint8_t host_player_id,
+                     const char *host_name);
+/* Host: roster from the phone, lobby_code[4] + N x [pid, team, name_len, name]. */
+void mesh_lobby_set_roster(const uint8_t *roster, uint16_t len);
+void mesh_lobby_scan(void);
+void mesh_lobby_join(uint32_t lobby_code, const char *username);
+void mesh_leave(void);
+
+/* Match */
+void mesh_match_start(const uint8_t *cfg, uint16_t len);    /* host */
+/* The host tells every gun; any other gun just leaves the match. */
+void mesh_match_end(uint8_t reason, uint8_t winning_team);
+void mesh_local_hit(uint8_t shooter_id, uint8_t damage);
+void mesh_local_death(uint8_t killer_id);
+/* Health or alive changed (for example a respawn): report it now. */
+void mesh_state_changed(void);
+
+/* CMD_BROADCAST_CODED_PHY test payload, up to MESH_PAYLOAD_MAX bytes. */
 void mesh_broadcast_raw(const uint8_t *data, uint16_t len);
 
-/* Typed broadcasts */
-void mesh_broadcast_lobby_announce(uint32_t lobby_code, uint8_t game_mode,
-                                   const char *host_name, uint8_t player_count);
-void mesh_broadcast_lobby_join(uint32_t lobby_code, uint8_t player_id,
-                               const char *username);
-/* Roster sync from host. roster bytes = lobby_code[4] + N×[pid,tid,nameLen,name],
- * built phone-side and wrapped here in a MESH_LOBBY_STATE frame. */
-void mesh_broadcast_lobby_state(const uint8_t *roster, uint16_t roster_len,
-                                uint8_t repeat_count);
-void mesh_broadcast_game_start(const uint8_t *config_data, uint16_t config_len,
-                               uint8_t repeat_count);
-
-/* Fired from mesh_process_received when a peer's MESH_GAME_START arrives
- * (non-origin, post-dedup) so the joiner's emitter can self-start the game
- * locally. cfg points at the raw game-config bytes (same layout as the
- * CMD_BROADCAST_GAME_CFG payload). */
-typedef void (*mesh_game_start_cb_t)(const uint8_t *cfg, uint16_t len);
-void mesh_set_game_start_cb(mesh_game_start_cb_t cb);
-void mesh_broadcast_player_state(uint8_t player_id, uint8_t team_id,
-                                 int32_t lat, int32_t lon,
-                                 uint8_t health, uint8_t ammo_pct,
-                                 uint8_t alive, uint16_t kills, uint16_t deaths);
-void mesh_broadcast_hit_event(uint8_t shooter_id, uint8_t target_id,
-                              uint8_t damage, uint8_t remaining_health,
-                              uint8_t hit_zone);
-void mesh_broadcast_player_death(uint8_t player_id, uint8_t killer_id,
-                                 uint16_t final_kills, uint16_t final_deaths,
-                                 uint8_t repeat_count);
-void mesh_broadcast_game_end(uint8_t reason, uint8_t winning_team,
-                             uint8_t repeat_count);
-void mesh_broadcast_scoreboard(uint8_t num_teams,
-                               const uint8_t *team_ids, const uint16_t *team_kills);
-void mesh_broadcast_player_respawn(uint8_t player_id, uint8_t repeat_count);
-
-/* Called from scan callback with received Coded PHY data */
-void mesh_process_received(const uint8_t *data, uint16_t len, int8_t rssi);
-
-/* Create the Coded PHY extended advertising set (call once after bt_enable) */
-int mesh_create_coded_adv_set(void);
+void mesh_get_stats(struct mesh_stats *out);
 
 #endif

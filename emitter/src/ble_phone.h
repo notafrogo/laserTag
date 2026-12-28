@@ -8,8 +8,16 @@
 
 typedef void (*ble_phone_rx_cb_t)(const uint8_t *data, uint16_t len);
 
-void ble_phone_init(ble_phone_rx_cb_t rx_cb);
-void ble_phone_notify(struct bt_conn *conn, const uint8_t *data, uint16_t len);
+/* Fires when the phone turns notifications on: the first moment it can receive
+ * anything. Runs on the Bluetooth thread. */
+typedef void (*ble_phone_subscribed_cb_t)(void);
+
+void ble_phone_init(ble_phone_rx_cb_t rx_cb, ble_phone_subscribed_cb_t subscribed_cb);
+/* The connected phone, or NULL. */
+void ble_phone_set_conn(struct bt_conn *conn);
+/* Queues a message for the phone and returns at once, from any thread. Dropped
+ * if no phone is connected. */
+void ble_phone_notify(const uint8_t *data, uint16_t len);
 
 /* ===== Log relay to phone =====
  *
@@ -25,7 +33,6 @@ void ble_phone_notify(struct bt_conn *conn, const uint8_t *data, uint16_t len);
  * (RTT) AND relay to the phone in one call, so there's a single source
  * of truth for the message text.
  */
-void ble_phone_log_set_conn(struct bt_conn *conn);
 void ble_phone_log(uint8_t severity, const char *fmt, ...);
 
 #define PLOG_INF(fmt, ...) do { \

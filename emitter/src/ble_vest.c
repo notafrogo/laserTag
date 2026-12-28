@@ -30,6 +30,7 @@ static ble_vest_disconnected_cb_t disconnected_cb;
 static ble_vest_ready_cb_t ready_cb;
 static uint8_t vest_mac[6];
 static bool has_vest_mac;
+static uint16_t local_addr_lsbs;
 
 /* GATT discovery state machine */
 enum discover_stage {
@@ -289,30 +290,31 @@ void ble_vest_on_scan_result(const bt_addr_le_t *addr, int8_t rssi,
         return;
     }
 
-    /* Look for vest name prefix "LT-V-" in the advertisement */
-    if (buf->len >= 2) {
-        uint8_t *d = buf->data;
-        uint16_t pos = 0;
-        while (pos + 1 < buf->len) {
-            uint8_t ad_len = d[pos];
-            if (ad_len == 0 || pos + 1 + ad_len > buf->len) {
-                break;
-            }
-            uint8_t ad_type = d[pos + 1];
-            if ((ad_type == BT_DATA_NAME_COMPLETE || ad_type == BT_DATA_NAME_SHORTENED) &&
-                ad_len >= 6) {
-                const char *name = (const char *)&d[pos + 2];
-                if (name[0] == 'L' && name[1] == 'T' && name[2] == '-' &&
-                    name[3] == 'V' && name[4] == '-') {
-                    LOG_INF("Found vest: RSSI=%d", rssi);
-                    ble_vest_stop_scan();
-                    vest_scan_connect(addr);
-                    return;
-                }
-            }
-            pos += ad_len + 1;
+    /* Connect only to a vest that names this gun (see VEST_AD_* in protocol.h).
+     * Matching on the "LT-V-" name alone grabbed other players' vests. */
+    const uint8_t *d = buf->data;
+    uint16_t pos = 0;
+    while (pos + 1 < buf->len) {
+        uint8_t ad_len = d[pos];
+        if (ad_len == 0 || pos + 1 + ad_len > buf->len) {
+            break;
         }
+        const uint8_t *v = &d[pos + 2];
+        if (d[pos + 1] == BT_DATA_MANUFACTURER_DATA && ad_len == 1 + VEST_AD_SIZE &&
+            sys_get_le16(&v[0]) == VEST_AD_COMPANY_ID && v[2] == VEST_AD_KIND &&
+            sys_get_le16(&v[3]) == local_addr_lsbs) {
+            LOG_INF("Found our vest: RSSI=%d", rssi);
+            ble_vest_stop_scan();
+            vest_scan_connect(addr);
+            return;
+        }
+        pos += ad_len + 1;
     }
+}
+
+void ble_vest_set_local_addr_lsbs(uint16_t lsbs)
+{
+    local_addr_lsbs = lsbs;
 }
 
 /* ===== Commands to Vest ===== */

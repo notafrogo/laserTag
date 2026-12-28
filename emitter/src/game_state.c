@@ -30,6 +30,9 @@ void game_state_init(void)
 void game_state_set_config(const struct emitter_config *new_cfg)
 {
     cfg = *new_cfg;
+    if (cfg.fire_rate_ms < MIN_FIRE_RATE_MS) {
+        cfg.fire_rate_ms = MIN_FIRE_RATE_MS;
+    }
     LOG_INF("Config set: dmg=%d mag=%d fire_rate=%dms reload=%dms hp=%d ff=%d",
             cfg.damage, cfg.mag_size, cfg.fire_rate_ms,
             cfg.reload_speed_ms, cfg.max_health, cfg.friendly_fire);

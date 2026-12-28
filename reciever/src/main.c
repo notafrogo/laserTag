@@ -56,6 +56,10 @@ static uint16_t expected_addr_lsbs;       /* IR-supplied low 2 bytes of emitter 
 static uint8_t  pending_emitter_player_id;
 static bool     pair_pending;
 static struct k_work_delayable pair_pending_timeout_work;
+/* Advertising can't restart inside disconnected(): the only connection slot is
+ * still in use there. This runs later and retries until it works. */
+static struct k_work_delayable adv_work;
+#define ADV_RETRY_MS 250
 #define PAIR_PENDING_TIMEOUT_MS 30000     /* 30 s — plenty of time for emitter to connect */
 
 /* Friendly list */
@@ -420,7 +424,7 @@ static void connected(struct bt_conn *conn, uint8_t err)
 static void disconnected(struct bt_conn *conn, uint8_t reason)
 {
     LOG_INF("Emitter disconnected (reason %d)", reason);
-    if (emitter_conn) {
+    if (conn == emitter_conn) {
         bt_conn_unref(emitter_conn);
         emitter_conn = NULL;
     }
@@ -431,14 +435,10 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
         current_state = VEST_PAIRED_IDLE;
     }
 
-    if (has_paired_addr) {
-        start_advertising();
-    } else if (pair_pending) {
-        /* A non-matching peer connected and was rejected — keep
-         * advertising so the IR-supplied emitter can still connect
-         * within the pair-pending window.
-         */
-        start_advertising();
+    if (has_paired_addr || pair_pending) {
+        /* pair_pending here means a non-matching peer was rejected: keep
+         * advertising so the emitter named over IR can still connect. */
+        k_work_reschedule(&adv_work, K_MSEC(100));
     } else {
         /* Unpair-button path lands here: drop back to listening for IR. */
         start_pairing_scan();
@@ -460,7 +460,7 @@ BT_CONN_CB_DEFINE(conn_callbacks) = {
  * Once paired, the vest advertises connectable+scannable with its name so
  * the emitter can find it. True directed advertising would be preferable
  * here, but legacy directed adv carries no payload and the emitter relies
- * on the "LT-V-" name prefix to identify vests, so we use undirected.
+ * on the manufacturer data to see which gun this vest wants, so we use undirected.
  */
 
 static void start_advertising(void)
@@ -468,9 +468,20 @@ static void start_advertising(void)
     bt_le_adv_stop();
     bt_le_scan_stop();
 
+    uint8_t target[VEST_AD_SIZE];
+    sys_put_le16(VEST_AD_COMPANY_ID, &target[0]);
+    target[2] = VEST_AD_KIND;
+    if (has_paired_addr) {
+        target[3] = paired_emitter_addr.a.val[0];
+        target[4] = paired_emitter_addr.a.val[1];
+    } else {
+        sys_put_le16(expected_addr_lsbs, &target[3]);
+    }
+
     struct bt_data ad[] = {
         BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
         BT_DATA(BT_DATA_NAME_COMPLETE, adv_name, strlen(adv_name)),
+        BT_DATA(BT_DATA_MANUFACTURER_DATA, target, sizeof(target)),
     };
     struct bt_le_adv_param param = BT_LE_ADV_PARAM_INIT(
         BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_SCANNABLE,
@@ -478,9 +489,17 @@ static void start_advertising(void)
 
     int err = bt_le_adv_start(&param, ad, ARRAY_SIZE(ad), NULL, 0);
     if (err && err != -EALREADY) {
-        LOG_ERR("Adv start failed (err %d)", err);
+        LOG_ERR("Adv start failed (err %d), retrying", err);
+        k_work_reschedule(&adv_work, K_MSEC(ADV_RETRY_MS));
     } else {
         LOG_INF("Advertising started (paired)");
+    }
+}
+
+static void adv_work_handler(struct k_work *work)
+{
+    if (!emitter_conn && (has_paired_addr || pair_pending)) {
+        start_advertising();
     }
 }
 
@@ -491,6 +510,7 @@ static void start_advertising(void)
  */
 static void start_pairing_scan(void)
 {
+    k_work_cancel_delayable(&adv_work);
     bt_le_adv_stop();
     LOG_INF("Pairing-listen mode (unpaired, waiting for IR pairing frame)");
 }
@@ -572,6 +592,7 @@ int main(void)
 
     /* Pair-pending timeout (reverts to UNPAIRED if no matching emitter connects) */
     k_work_init_delayable(&pair_pending_timeout_work, pair_pending_timeout_handler);
+    k_work_init_delayable(&adv_work, adv_work_handler);
 
     /* NVS settings.
      *

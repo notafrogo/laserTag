@@ -1,310 +1,296 @@
+/* Mesh v2 on the gun: radio, timers and locking. The protocol itself is in
+ * common/src/mesh_core.c and is tested on a laptop (tests/mesh).
+ *
+ * The gun listens all the time. A frame goes out as one advertising event,
+ * and the next one starts from the controller's `sent` callback, so there is
+ * no fixed hold during which the gun is deaf. */
+
 #include "mesh.h"
 #include "ble_phone.h"
+#include "ble_vest.h"
 #include <zephyr/kernel.h>
 #include <zephyr/random/random.h>
-#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/logging/log.h>
-#include <stdlib.h>
 #include <string.h>
 
 LOG_MODULE_REGISTER(mesh, LOG_LEVEL_INF);
 
-/* ===== State ===== */
-static uint8_t local_player_id;
-static uint8_t local_team_id;
-static struct bt_conn *phone_conn;
-static uint16_t seq_counter;
-static mesh_game_start_cb_t game_start_cb;
+/* Pause between two of our own frames, so we hear replies and relays. */
+#define MESH_TX_GAP_MS      10
+/* If the controller never reports a frame as sent, give up on it. */
+#define MESH_TX_WATCHDOG_MS 150
+/* Scanning and advertising at once is normal for both the Nordic and the
+ * Zephyr controller. If a bench test shows frames not going out while the
+ * scanner runs, set this to 1: the scanner then stops for each frame and
+ * resumes from the `sent` callback. */
+#define MESH_PAUSE_SCAN_FOR_TX 0
 
-/* ===== Coded PHY Advertising Set ===== */
-static struct bt_le_ext_adv *coded_adv_set;
-static struct k_work_delayable stop_adv_work;
-static struct k_work tx_pump_work;
-static atomic_t is_broadcasting = ATOMIC_INIT(0);
+/* The frame must fit one advertising PDU: 2 bytes of AD header + the frame.
+ * The controller's default limit is 31 bytes. */
+#ifdef CONFIG_BT_CTLR_ADV_DATA_LEN_MAX
+BUILD_ASSERT(MESH_FRAME_MAX + 2 <= CONFIG_BT_CTLR_ADV_DATA_LEN_MAX,
+             "raise CONFIG_BT_CTLR_ADV_DATA_LEN_MAX");
+#endif
+#ifdef CONFIG_BT_CTLR_SCAN_DATA_LEN_MAX
+BUILD_ASSERT(MESH_FRAME_MAX + 2 <= CONFIG_BT_CTLR_SCAN_DATA_LEN_MAX,
+             "raise CONFIG_BT_CTLR_SCAN_DATA_LEN_MAX");
+#endif
 
-/* ===== TX Queue (multi-context callers serialized into one BLE op stream) =====
- * Callers come from system workqueue (periodic timers), BT host thread
- * (on_vest_hit -> mesh_broadcast_hit_event), and the GATT write handler.
- * Without queueing, overlapping broadcasts fail with -EBUSY and are lost.
- */
-#define MESH_TX_QUEUE_SIZE 4
-struct mesh_tx_slot {
-    uint8_t  buf[256];
-    uint16_t len;
-};
-static struct mesh_tx_slot tx_queue[MESH_TX_QUEUE_SIZE];
-static uint8_t tx_q_head;
-static uint8_t tx_q_tail;
-static uint8_t tx_q_count;
-K_MUTEX_DEFINE(tx_q_mutex);
+static struct mesh_core core;
+static const struct mesh_app_callbacks *app;
 
-/* ===== Dedup Ring Buffer ===== */
-struct dedup_entry {
-    uint8_t  origin_id;
-    uint16_t seq_num;
-    bool     used;
-};
-static struct dedup_entry dedup_buf[MESH_DEDUP_SIZE];
-static uint8_t dedup_idx;
+/* Guards `core`. Zephyr mutexes can be taken again by their owner, so a
+ * callback may call back into this file. Never wait for Bluetooth while
+ * holding it: the thread that would end the wait may want this lock. */
+K_MUTEX_DEFINE(core_lock);
 
-/* ===== Scan ===== */
-static struct bt_le_scan_param coded_scan_param = {
-    .type     = BT_LE_SCAN_TYPE_PASSIVE,
-    .options  = BT_LE_SCAN_OPT_CODED,
-    .interval = 0x00A0,
-    .window   = 0x00A0,
+static struct bt_le_ext_adv *adv_set;
+static struct k_work_delayable pump_work;
+static struct k_work_delayable tx_watchdog_work;
+
+/* Received frames wait here for the system workqueue. The Bluetooth receive
+ * thread has a small stack and must never wait, so it only copies them. */
+struct rx_frame {
+    uint8_t len;
+    uint8_t data[MESH_FRAME_MAX];
 };
 
-/* ===== Repeat broadcast state ===== */
-static uint8_t repeat_buf[256];
-static uint16_t repeat_len;
-static uint8_t repeat_remaining;
-static struct k_work_delayable repeat_work;
+#define MESH_RX_QUEUE_LEN 12
+K_MSGQ_DEFINE(rx_queue, sizeof(struct rx_frame), MESH_RX_QUEUE_LEN, 1);
+static struct k_work rx_work;
+static atomic_t radio_busy = ATOMIC_INIT(0);
+static atomic_t scan_wanted = ATOMIC_INIT(0);
 
-/* ===== Relay work (avoids blocking BT thread) ===== */
-static uint8_t relay_buf_pending[256];
-static uint16_t relay_len_pending;
-static struct k_work_delayable relay_work;
+/* One radio listens for both the mesh (Coded PHY) and a vest that wants to
+ * connect (1M PHY). Units of 0.625 ms. With a vest linked, the mesh gets all of
+ * the time. Without one, it gets 80 of every 100 ms: a vest adverts every
+ * 100-150 ms, so 20 ms still finds it in about a second. Asking for the full
+ * window on both would leave the split to the controller. */
+#define SCAN_INTERVAL       160     /* 100 ms */
+#define SCAN_WINDOW_VEST    32      /* 20 ms */
 
-/* ===== Internal ===== */
+/* ===== Core callbacks ===== */
 
-static bool dedup_check_and_insert(uint8_t origin_id, uint16_t seq_num)
+static uint32_t plat_rand(void *ctx)
 {
-    for (int i = 0; i < MESH_DEDUP_SIZE; i++) {
-        if (dedup_buf[i].used &&
-            dedup_buf[i].origin_id == origin_id &&
-            dedup_buf[i].seq_num == seq_num) {
-            return true;
-        }
-    }
-    dedup_buf[dedup_idx].origin_id = origin_id;
-    dedup_buf[dedup_idx].seq_num = seq_num;
-    dedup_buf[dedup_idx].used = true;
-    dedup_idx = (dedup_idx + 1) % MESH_DEDUP_SIZE;
-    return false;
+    ARG_UNUSED(ctx);
+    return sys_rand32_get();
 }
 
-static bool tx_q_push(const uint8_t *data, uint16_t len)
+static void plat_get_local_state(void *ctx, struct mesh_local_state *out)
 {
-    if (len == 0 || len > sizeof(tx_queue[0].buf)) {
-        return false;
-    }
-    bool ok = false;
-    k_mutex_lock(&tx_q_mutex, K_FOREVER);
-    if (tx_q_count < MESH_TX_QUEUE_SIZE) {
-        memcpy(tx_queue[tx_q_tail].buf, data, len);
-        tx_queue[tx_q_tail].len = len;
-        tx_q_tail = (tx_q_tail + 1) % MESH_TX_QUEUE_SIZE;
-        tx_q_count++;
-        ok = true;
-    }
-    k_mutex_unlock(&tx_q_mutex);
-    return ok;
+    ARG_UNUSED(ctx);
+    app->get_local_state(out);
 }
 
-static bool tx_q_pop(uint8_t *out, uint16_t *out_len)
+static void plat_to_phone(void *ctx, const uint8_t *msg, uint16_t len)
 {
-    bool ok = false;
-    k_mutex_lock(&tx_q_mutex, K_FOREVER);
-    if (tx_q_count > 0) {
-        *out_len = tx_queue[tx_q_head].len;
-        memcpy(out, tx_queue[tx_q_head].buf, *out_len);
-        tx_q_head = (tx_q_head + 1) % MESH_TX_QUEUE_SIZE;
-        tx_q_count--;
-        ok = true;
-    }
-    k_mutex_unlock(&tx_q_mutex);
-    return ok;
-}
+    uint8_t buf[1 + MESH_PHONE_HDR_SIZE + MESH_PHONE_PAYLOAD_MAX];
 
-static void do_coded_broadcast(const uint8_t *data, uint16_t len)
-{
-    if (!coded_adv_set || len == 0) {
+    ARG_UNUSED(ctx);
+    if (len == 0 || len > sizeof(buf) - 1) {
         return;
     }
-    if (!tx_q_push(data, len)) {
-        LOG_WRN("Mesh TX queue full, dropping %u byte broadcast", len);
-        return;
-    }
-    if (!atomic_get(&is_broadcasting)) {
-        k_work_submit(&tx_pump_work);
-    }
+    buf[0] = CMD_BROADCAST_CODED_PHY;   /* 0x05: mesh data for the phone */
+    memcpy(&buf[1], msg, len);
+    ble_phone_notify(buf, len + 1);
 }
 
-static void tx_pump_handler(struct k_work *work)
+static void plat_player_assigned(void *ctx, uint8_t player_id, uint8_t team_id)
 {
-    if (atomic_get(&is_broadcasting)) {
-        return;
-    }
+    ARG_UNUSED(ctx);
+    app->player_assigned(player_id, team_id);
+}
 
-    uint8_t buf[256];
-    uint16_t len;
-    if (!tx_q_pop(buf, &len)) {
+static void plat_game_start(void *ctx, const uint8_t *cfg, uint16_t len)
+{
+    ARG_UNUSED(ctx);
+    app->game_start(cfg, len);
+}
+
+static void plat_game_end(void *ctx, uint8_t reason, uint8_t winning_team)
+{
+    ARG_UNUSED(ctx);
+    app->game_end(reason, winning_team);
+}
+
+static void plat_kill_confirmed(void *ctx, uint8_t victim_id)
+{
+    ARG_UNUSED(ctx);
+    app->kill_confirmed(victim_id);
+}
+
+static const struct mesh_platform platform = {
+    .rand32 = plat_rand,
+    .get_local_state = plat_get_local_state,
+    .to_phone = plat_to_phone,
+    .player_assigned = plat_player_assigned,
+    .game_start = plat_game_start,
+    .game_end = plat_game_end,
+    .kill_confirmed = plat_kill_confirmed,
+};
+
+/* ===== Transmit ===== */
+
+static void pump_now(void)
+{
+    k_work_reschedule(&pump_work, K_NO_WAIT);
+}
+
+static void tx_done(void)
+{
+    atomic_set(&radio_busy, 0);
+    if (MESH_PAUSE_SCAN_FOR_TX && atomic_get(&scan_wanted)) {
         mesh_start_scanner();
-        return;
     }
-    if (!coded_adv_set) {
-        return;
+    k_work_reschedule(&pump_work, K_MSEC(MESH_TX_GAP_MS));
+}
+
+static void adv_sent(struct bt_le_ext_adv *adv, struct bt_le_ext_adv_sent_info *info)
+{
+    ARG_UNUSED(adv);
+    ARG_UNUSED(info);
+    k_work_cancel_delayable(&tx_watchdog_work);
+    tx_done();
+}
+
+static const struct bt_le_ext_adv_cb adv_callbacks = {
+    .sent = adv_sent,
+};
+
+static void tx_watchdog_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    if (atomic_get(&radio_busy)) {
+        LOG_WRN("Mesh frame never reported as sent; stopping it");
+        bt_le_ext_adv_stop(adv_set);
+        tx_done();
+    }
+}
+
+static void pump_handler(struct k_work *work)
+{
+    uint8_t frame[MESH_FRAME_MAX];
+    uint16_t len = 0;
+
+    ARG_UNUSED(work);
+    if (!adv_set || atomic_get(&radio_busy)) {
+        return;     /* tx_done() runs the pump again */
     }
 
-    bt_le_scan_stop();
+    uint32_t now = k_uptime_get_32();
+
+    k_mutex_lock(&core_lock, K_FOREVER);
+    bool have = mesh_core_poll(&core, now, frame, &len);
+    uint32_t wait = mesh_core_next_wakeup(&core, now);
+    k_mutex_unlock(&core_lock);
+
+    if (!have) {
+        if (wait != UINT32_MAX) {
+            k_work_reschedule(&pump_work, K_MSEC(wait));
+        }
+        return;
+    }
 
     struct bt_data ad[] = {
-        BT_DATA(BT_DATA_MANUFACTURER_DATA, buf, len)
+        BT_DATA(BT_DATA_MANUFACTURER_DATA, frame, len),
     };
-
-    int err = bt_le_ext_adv_set_data(coded_adv_set, ad, ARRAY_SIZE(ad), NULL, 0);
-    if (err) {
-        LOG_ERR("Coded PHY set data failed (err %d)", err);
-        mesh_start_scanner();
-        k_work_submit(&tx_pump_work);
-        return;
-    }
-
-    struct bt_le_ext_adv_start_param start_param = {
+    struct bt_le_ext_adv_start_param start = {
         .timeout = 0,
         .num_events = 1,
     };
-    err = bt_le_ext_adv_start(coded_adv_set, &start_param);
+
+    if (MESH_PAUSE_SCAN_FOR_TX) {
+        bt_le_scan_stop();
+    }
+    /* Set before starting: `sent` can fire before bt_le_ext_adv_start returns. */
+    atomic_set(&radio_busy, 1);
+
+    int err = bt_le_ext_adv_set_data(adv_set, ad, ARRAY_SIZE(ad), NULL, 0);
+
+    if (!err) {
+        err = bt_le_ext_adv_start(adv_set, &start);
+    }
     if (err) {
-        LOG_ERR("Coded PHY adv start failed (err %d)", err);
-        mesh_start_scanner();
-        k_work_submit(&tx_pump_work);
+        /* The frame is lost; the next periodic copy replaces it. */
+        LOG_WRN("Mesh send failed (err %d)", err);
+        tx_done();
+        return;
+    }
+    k_work_reschedule(&tx_watchdog_work, K_MSEC(MESH_TX_WATCHDOG_MS));
+}
+
+/* ===== Receive ===== */
+
+static void rx_handler(struct k_work *work)
+{
+    struct rx_frame f;
+
+    ARG_UNUSED(work);
+    while (k_msgq_get(&rx_queue, &f, K_NO_WAIT) == 0) {
+        k_mutex_lock(&core_lock, K_FOREVER);
+        mesh_core_rx(&core, k_uptime_get_32(), f.data, f.len);
+        k_mutex_unlock(&core_lock);
+    }
+    pump_now();     /* a frame may have queued a relay or a reply */
+}
+
+void mesh_on_scan(const struct bt_le_scan_recv_info *info, struct net_buf_simple *buf)
+{
+    /* Mesh frames go out on Coded PHY only. The 1M band is full of unrelated
+     * adverts, so don't even parse those. */
+    if (info->primary_phy != BT_GAP_LE_PHY_CODED) {
         return;
     }
 
-    atomic_set(&is_broadcasting, 1);
-    k_work_reschedule(&stop_adv_work, K_MSEC(500));
-}
+    const uint8_t *d = buf->data;
+    uint16_t pos = 0;
 
-static void stop_adv_handler(struct k_work *work)
-{
-    bt_le_ext_adv_stop(coded_adv_set);
-    atomic_set(&is_broadcasting, 0);
-    k_work_submit(&tx_pump_work);
-}
+    while (pos + 1 < buf->len) {
+        uint8_t ad_len = d[pos];
 
-static void repeat_work_handler(struct k_work *work)
-{
-    if (repeat_remaining > 0) {
-        repeat_remaining--;
-        do_coded_broadcast(repeat_buf, repeat_len);
-        if (repeat_remaining > 0) {
-            k_work_reschedule(&repeat_work, K_MSEC(200));
+        if (ad_len == 0 || pos + 1 + ad_len > buf->len) {
+            return;
         }
+        if (d[pos + 1] == BT_DATA_MANUFACTURER_DATA) {
+            struct rx_frame f;
+
+            if (ad_len - 1 > MESH_FRAME_MAX) {
+                return;     /* not one of ours */
+            }
+            f.len = ad_len - 1;
+            memcpy(f.data, &d[pos + 2], f.len);
+            if (k_msgq_put(&rx_queue, &f, K_NO_WAIT)) {
+                LOG_WRN("Mesh receive queue full, frame dropped");
+            }
+            k_work_submit(&rx_work);
+            return;
+        }
+        pos += ad_len + 1;
     }
-}
-
-static uint16_t next_seq(void)
-{
-    return seq_counter++;
-}
-
-static uint16_t build_mesh_packet(uint8_t *buf, size_t buf_size,
-                                  uint8_t mesh_type, const uint8_t *payload,
-                                  uint8_t payload_len)
-{
-    if (MESH_HEADER_SIZE + payload_len > buf_size) {
-        return 0;
-    }
-    struct mesh_header *hdr = (struct mesh_header *)buf;
-    hdr->mesh_type = mesh_type;
-    hdr->origin_id = local_player_id;
-    hdr->seq_num = sys_cpu_to_le16(next_seq());
-    hdr->ttl = MESH_DEFAULT_TTL;
-    hdr->payload_len = payload_len;
-    if (payload_len > 0 && payload) {
-        memcpy(buf + MESH_HEADER_SIZE, payload, payload_len);
-    }
-    return MESH_HEADER_SIZE + payload_len;
-}
-
-static void broadcast_with_repeat(uint8_t mesh_type, const uint8_t *payload,
-                                  uint8_t payload_len, uint8_t repeat_count)
-{
-    uint8_t buf[256];
-    uint16_t len = build_mesh_packet(buf, sizeof(buf), mesh_type, payload, payload_len);
-    if (len == 0) {
-        return;
-    }
-    do_coded_broadcast(buf, len);
-
-    if (repeat_count > 1) {
-        memcpy(repeat_buf, buf, len);
-        repeat_len = len;
-        repeat_remaining = repeat_count - 1;
-        k_work_reschedule(&repeat_work, K_MSEC(200));
-    }
-}
-
-static void forward_to_phone(const uint8_t *data, uint16_t len)
-{
-    if (!phone_conn || len == 0 || len > 254) {
-        return;
-    }
-    uint8_t notify_buf[255];
-    notify_buf[0] = 0x05;
-    memcpy(&notify_buf[1], data, len);
-    ble_phone_notify(phone_conn, notify_buf, len + 1);
-}
-
-static void relay_work_handler(struct k_work *work)
-{
-    do_coded_broadcast(relay_buf_pending, relay_len_pending);
-}
-
-static void relay_message(const uint8_t *data, uint16_t len)
-{
-    if (len < MESH_HEADER_SIZE || len > sizeof(relay_buf_pending)) {
-        return;
-    }
-
-    memcpy(relay_buf_pending, data, len);
-    relay_len_pending = len;
-
-    struct mesh_header *hdr = (struct mesh_header *)relay_buf_pending;
-    hdr->ttl = hdr->ttl - 1;
-
-    uint32_t jitter = MESH_RELAY_JITTER_MIN +
-                      (sys_rand32_get() % (MESH_RELAY_JITTER_MAX - MESH_RELAY_JITTER_MIN + 1));
-    k_work_reschedule(&relay_work, K_MSEC(jitter));
-}
-
-/* ===== Public API ===== */
-
-void mesh_init(void)
-{
-    k_work_init(&tx_pump_work, tx_pump_handler);
-    k_work_init_delayable(&stop_adv_work, stop_adv_handler);
-    k_work_init_delayable(&repeat_work, repeat_work_handler);
-    k_work_init_delayable(&relay_work, relay_work_handler);
-    memset(dedup_buf, 0, sizeof(dedup_buf));
-    dedup_idx = 0;
-    seq_counter = 0;
-    tx_q_head = 0;
-    tx_q_tail = 0;
-    tx_q_count = 0;
-}
-
-void mesh_set_identity(uint8_t player_id, uint8_t team_id)
-{
-    local_player_id = player_id;
-    local_team_id = team_id;
-}
-
-void mesh_set_game_start_cb(mesh_game_start_cb_t cb)
-{
-    game_start_cb = cb;
-}
-
-void mesh_set_phone_conn(struct bt_conn *conn)
-{
-    phone_conn = conn;
 }
 
 void mesh_start_scanner(void)
 {
-    int err = bt_le_scan_start(&coded_scan_param, NULL);
+    bool find_vest = !ble_vest_link_up();
+    uint16_t mesh_window = find_vest ? SCAN_INTERVAL - SCAN_WINDOW_VEST : SCAN_INTERVAL;
+    struct bt_le_scan_param param = {
+        .type           = BT_LE_SCAN_TYPE_PASSIVE,
+        .options        = BT_LE_SCAN_OPT_CODED |
+                          (find_vest ? 0 : BT_LE_SCAN_OPT_NO_1M),
+        .interval       = SCAN_INTERVAL,
+        .window         = SCAN_WINDOW_VEST,
+        .interval_coded = SCAN_INTERVAL,
+        .window_coded   = mesh_window,
+    };
+
+    atomic_set(&scan_wanted, 1);
+
+    /* A running scanner keeps its old settings, so stop it first. */
+    bt_le_scan_stop();
+    int err = bt_le_scan_start(&param, NULL);
+
     if (err && err != -EALREADY) {
         LOG_ERR("Coded PHY scanner start failed (err %d)", err);
     }
@@ -312,220 +298,129 @@ void mesh_start_scanner(void)
 
 void mesh_stop_scanner(void)
 {
+    atomic_set(&scan_wanted, 0);
     bt_le_scan_stop();
 }
 
-void mesh_broadcast_raw(const uint8_t *data, uint16_t len)
+/* ===== Setup ===== */
+
+void mesh_init(const struct mesh_app_callbacks *callbacks)
 {
-    do_coded_broadcast(data, len);
+    static const uint8_t no_addr[MESH_ADDR_LEN];
+
+    app = callbacks;
+    k_work_init_delayable(&pump_work, pump_handler);
+    k_work_init_delayable(&tx_watchdog_work, tx_watchdog_handler);
+    k_work_init(&rx_work, rx_handler);
+    /* The real address and boot ID are set in mesh_radio_start. */
+    mesh_core_init(&core, &platform, NULL, no_addr, 0);
 }
 
-void mesh_broadcast_lobby_announce(uint32_t lobby_code, uint8_t game_mode,
-                                   const char *host_name, uint8_t player_count)
+int mesh_radio_start(void)
 {
-    /* Wire layout (matches iOS handleLobbyAnnounce):
-     * lobby_code[4] + game_mode[1] + name_len[1] + name[name_len] + player_count[1]
-     */
-    uint8_t payload[32];
-    uint8_t idx = 0;
-    sys_put_le32(lobby_code, &payload[idx]); idx += 4;
-    payload[idx++] = game_mode;
-    uint8_t name_len = strlen(host_name);
-    if (name_len > 16) name_len = 16;
-    payload[idx++] = name_len;
-    memcpy(&payload[idx], host_name, name_len); idx += name_len;
-    payload[idx++] = player_count;
+    bt_addr_le_t addrs[1];
+    size_t count = 1;
 
-    uint8_t buf[256];
-    uint16_t len = build_mesh_packet(buf, sizeof(buf), MESH_LOBBY_ANNOUNCE, payload, idx);
-    if (len > 0) {
-        do_coded_broadcast(buf, len);
-    }
-}
-
-void mesh_broadcast_lobby_join(uint32_t lobby_code, uint8_t player_id,
-                               const char *username)
-{
-    /* Wire layout (matches iOS handleLobbyJoin):
-     * lobby_code[4] + player_id[1] + name_len[1] + name[name_len]
-     */
-    uint8_t payload[32];
-    uint8_t idx = 0;
-    sys_put_le32(lobby_code, &payload[idx]); idx += 4;
-    payload[idx++] = player_id;
-    uint8_t name_len = strlen(username);
-    if (name_len > 16) name_len = 16;
-    payload[idx++] = name_len;
-    memcpy(&payload[idx], username, name_len); idx += name_len;
-    broadcast_with_repeat(MESH_LOBBY_JOIN, payload, idx, 3);
-}
-
-void mesh_broadcast_lobby_state(const uint8_t *roster, uint16_t roster_len,
-                                uint8_t repeat_count)
-{
-    /* roster is built phone-side and already has the exact MESH_LOBBY_STATE
-     * payload layout (lobby_code[4] + N×[pid,tid,nameLen,name]); we just wrap
-     * it in a mesh frame with our origin id + monotonic seq. */
-    if (roster_len == 0 || roster_len > 250) {
-        return;
-    }
-    broadcast_with_repeat(MESH_LOBBY_STATE, roster, (uint8_t)roster_len, repeat_count);
-}
-
-void mesh_broadcast_game_start(const uint8_t *config_data, uint16_t config_len,
-                               uint8_t repeat_count)
-{
-    broadcast_with_repeat(MESH_GAME_START, config_data, config_len, repeat_count);
-}
-
-void mesh_broadcast_player_state(uint8_t player_id, uint8_t team_id,
-                                 int32_t lat, int32_t lon,
-                                 uint8_t health, uint8_t ammo_pct,
-                                 uint8_t alive, uint16_t kills, uint16_t deaths)
-{
-    uint8_t payload[17];
-    payload[0] = player_id;
-    payload[1] = team_id;
-    sys_put_le32((uint32_t)lat, &payload[2]);
-    sys_put_le32((uint32_t)lon, &payload[6]);
-    payload[10] = health;
-    payload[11] = ammo_pct;
-    payload[12] = alive;
-    sys_put_le16(kills, &payload[13]);
-    sys_put_le16(deaths, &payload[15]);
-
-    uint8_t buf[256];
-    uint16_t len = build_mesh_packet(buf, sizeof(buf), MESH_PLAYER_STATE, payload, 17);
-    if (len > 0) {
-        do_coded_broadcast(buf, len);
-    }
-}
-
-void mesh_broadcast_hit_event(uint8_t shooter_id, uint8_t target_id,
-                              uint8_t damage, uint8_t remaining_health,
-                              uint8_t hit_zone)
-{
-    uint8_t payload[5] = { shooter_id, target_id, damage, remaining_health, hit_zone };
-    uint8_t buf[256];
-    uint16_t len = build_mesh_packet(buf, sizeof(buf), MESH_HIT_EVENT, payload, 5);
-    if (len > 0) {
-        do_coded_broadcast(buf, len);
-    }
-}
-
-void mesh_broadcast_player_death(uint8_t player_id, uint8_t killer_id,
-                                 uint16_t final_kills, uint16_t final_deaths,
-                                 uint8_t repeat_count)
-{
-    uint8_t payload[6];
-    payload[0] = player_id;
-    payload[1] = killer_id;
-    sys_put_le16(final_kills, &payload[2]);
-    sys_put_le16(final_deaths, &payload[4]);
-    broadcast_with_repeat(MESH_PLAYER_DEATH, payload, 6, repeat_count);
-}
-
-void mesh_broadcast_game_end(uint8_t reason, uint8_t winning_team,
-                             uint8_t repeat_count)
-{
-    uint8_t payload[2] = { reason, winning_team };
-    broadcast_with_repeat(MESH_GAME_END, payload, 2, repeat_count);
-}
-
-void mesh_broadcast_scoreboard(uint8_t num_teams,
-                               const uint8_t *team_ids, const uint16_t *team_kills)
-{
-    uint8_t payload[32];
-    uint8_t idx = 0;
-    payload[idx++] = num_teams;
-    for (int i = 0; i < num_teams && idx + 3 <= sizeof(payload); i++) {
-        payload[idx++] = team_ids[i];
-        sys_put_le16(team_kills[i], &payload[idx]); idx += 2;
+    bt_id_get(addrs, &count);
+    if (count == 0) {
+        LOG_ERR("No Bluetooth address; mesh disabled");
+        return -ENODEV;
     }
 
-    uint8_t buf[256];
-    uint16_t len = build_mesh_packet(buf, sizeof(buf), MESH_SCOREBOARD, payload, idx);
-    if (len > 0) {
-        do_coded_broadcast(buf, len);
-    }
-}
+    k_mutex_lock(&core_lock, K_FOREVER);
+    mesh_core_init(&core, &platform, NULL, addrs[0].a.val, (uint8_t)sys_rand32_get());
+    k_mutex_unlock(&core_lock);
 
-void mesh_broadcast_player_respawn(uint8_t player_id, uint8_t repeat_count)
-{
-    uint8_t payload[1] = { player_id };
-    broadcast_with_repeat(MESH_PLAYER_RESPAWN, payload, 1, repeat_count);
-}
-
-void mesh_process_received(const uint8_t *data, uint16_t len, int8_t rssi)
-{
-    if (len < MESH_HEADER_SIZE) {
-        return;
-    }
-
-    struct mesh_header hdr;
-    hdr.mesh_type   = data[0];
-    hdr.origin_id   = data[1];
-    hdr.seq_num     = sys_get_le16(&data[2]);
-    hdr.ttl         = data[4];
-    hdr.payload_len = data[5];
-
-    if (hdr.origin_id == local_player_id) {
-        return;
-    }
-
-    if (dedup_check_and_insert(hdr.origin_id, hdr.seq_num)) {
-        return;
-    }
-
-    LOG_INF("Mesh RX: type=0x%02x from=%d seq=%d ttl=%d rssi=%d",
-            hdr.mesh_type, hdr.origin_id, hdr.seq_num, hdr.ttl, rssi);
-
-    /* Privacy filter: only relay PLAYER_STATE from same team */
-    bool should_relay = true;
-    bool should_forward = true;
-
-    if (hdr.mesh_type == MESH_PLAYER_STATE && hdr.payload_len >= 2) {
-        uint8_t msg_team_id = data[MESH_HEADER_SIZE + 1];
-        if (msg_team_id != local_team_id) {
-            should_relay = false;
-            should_forward = false;
-        }
-    }
-
-    /* Joiner self-start: a peer's GAME_START carries the full game config.
-     * Apply it locally so this emitter enters its active game state without a
-     * phone round-trip. Fires once per unique frame (dedup-gated above). The
-     * normal relay below still propagates the frame to further-hop peers. */
-    if (hdr.mesh_type == MESH_GAME_START && game_start_cb &&
-        MESH_HEADER_SIZE + hdr.payload_len <= len) {
-        game_start_cb(&data[MESH_HEADER_SIZE], hdr.payload_len);
-    }
-
-    if (should_forward) {
-        forward_to_phone(data, len);
-    }
-
-    if (should_relay && hdr.ttl > 0) {
-        relay_message(data, len);
-    }
-}
-
-/* Called during init to create the Coded PHY advertising set */
-int mesh_create_coded_adv_set(void)
-{
     struct bt_le_adv_param adv_param = {
         .id = BT_ID_DEFAULT,
         .sid = 1,
         .secondary_max_skip = 0,
-        .options = BT_LE_ADV_OPT_EXT_ADV | BT_LE_ADV_OPT_CODED,
+        /* Use the identity address, so it matches `origin` in the frame. */
+        .options = BT_LE_ADV_OPT_EXT_ADV | BT_LE_ADV_OPT_CODED |
+                   BT_LE_ADV_OPT_USE_IDENTITY,
         .interval_min = BT_GAP_ADV_FAST_INT_MIN_2,
         .interval_max = BT_GAP_ADV_FAST_INT_MAX_2,
         .peer = NULL,
     };
+    int err = bt_le_ext_adv_create(&adv_param, &adv_callbacks, &adv_set);
 
-    int err = bt_le_ext_adv_create(&adv_param, NULL, &coded_adv_set);
     if (err) {
         LOG_ERR("Coded PHY adv set create failed (err %d)", err);
+        return err;
     }
-    return err;
+    mesh_start_scanner();
+    return 0;
+}
+
+/* ===== API: lock, call the core, run the pump ===== */
+
+#define WITH_CORE(call) do { \
+    k_mutex_lock(&core_lock, K_FOREVER); \
+    call; \
+    k_mutex_unlock(&core_lock); \
+    pump_now(); \
+} while (0)
+
+void mesh_lobby_host(uint32_t lobby_code, uint8_t game_mode, uint8_t host_player_id,
+                     const char *host_name)
+{
+    WITH_CORE(mesh_core_lobby_host(&core, k_uptime_get_32(), lobby_code, game_mode,
+                                   host_player_id, host_name));
+}
+
+void mesh_lobby_set_roster(const uint8_t *roster, uint16_t len)
+{
+    WITH_CORE(mesh_core_lobby_roster(&core, k_uptime_get_32(), roster, len));
+}
+
+void mesh_lobby_scan(void)
+{
+    WITH_CORE(mesh_core_lobby_scan(&core));
+}
+
+void mesh_lobby_join(uint32_t lobby_code, const char *username)
+{
+    WITH_CORE(mesh_core_lobby_join(&core, k_uptime_get_32(), lobby_code, username));
+}
+
+void mesh_leave(void)
+{
+    WITH_CORE(mesh_core_leave(&core));
+}
+
+void mesh_match_start(const uint8_t *cfg, uint16_t len)
+{
+    WITH_CORE(mesh_core_match_start(&core, k_uptime_get_32(), cfg, len));
+}
+
+void mesh_match_end(uint8_t reason, uint8_t winning_team)
+{
+    WITH_CORE(mesh_core_match_end(&core, k_uptime_get_32(), reason, winning_team));
+}
+
+void mesh_local_hit(uint8_t shooter_id, uint8_t damage)
+{
+    WITH_CORE(mesh_core_local_hit(&core, k_uptime_get_32(), shooter_id, damage));
+}
+
+void mesh_local_death(uint8_t killer_id)
+{
+    WITH_CORE(mesh_core_local_death(&core, k_uptime_get_32(), killer_id));
+}
+
+void mesh_state_changed(void)
+{
+    WITH_CORE(mesh_core_state_changed(&core, k_uptime_get_32()));
+}
+
+void mesh_broadcast_raw(const uint8_t *data, uint16_t len)
+{
+    WITH_CORE(mesh_core_send_raw(&core, k_uptime_get_32(), data, len));
+}
+
+void mesh_get_stats(struct mesh_stats *out)
+{
+    k_mutex_lock(&core_lock, K_FOREVER);
+    *out = core.stats;
+    k_mutex_unlock(&core_lock);
 }

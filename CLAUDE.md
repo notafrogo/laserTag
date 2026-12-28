@@ -1,114 +1,79 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+nRF52840 Zephyr firmware for a laser-tag system. Two binaries:
 
-## Project
+- `emitter/` — the gun (`LT-E-XXXX`). BLE peripheral to the phone, BLE central to the vest, 38 kHz IR transmitter, Coded PHY mesh node. Owns all game state.
+- `reciever/` (sic) — the vest (`LT-V-XXXX`). BLE peripheral to the emitter, VS1838B IR receiver.
+- `common/` — phone and vest protocol (`protocol.h`), the mesh protocol (`mesh_core.[ch]`, plain C with no Zephyr calls), IR encode/decode (`ir_protocol.[ch]`).
+- `tests/mesh/` — runs `mesh_core.c` on the Mac with simulated guns: `make -C tests/mesh`.
 
-NRF52840 Zephyr firmware for a laser-tag system. Two binaries built from this tree:
+The iOS app is a separate git repo, checked out at `../IOS/`, with its own `CLAUDE.md`.
 
-- `emitter/` — the "gun." BLE peripheral to the phone (`LT-E-XXXX`), BLE central to the vest, IR LED transmitter (PWM 38 kHz), Coded-PHY mesh broadcaster + observer.
-- `reciever/` — the "vest." BLE peripheral to the emitter (`LT-V-XXXX`), VS1838B IR receiver.
-- `common/` — shared protocol definitions (`protocol.h`), IR encoder/decoder (`ir_protocol.[ch]`).
+## Critical: keep the iOS app in sync
 
-Companion iOS app lives at `~/Documents/laserTag/` and has its own `CLAUDE.md` covering the app side.
+If a change affects the phone↔emitter BLE interface and the app-side work isn't obvious from the diff, add a `### PENDING` entry to `IOS_SYNC.md` **in the same firmware commit**. That file has the entry format and says when a note is needed.
 
-## ‼️ Critical: keeping the iOS app in sync
+The interface is:
+- `common/include/protocol.h` — `CMD_*` / `RSP_*` opcodes and payloads
+- `emitter/src/ble_phone.{c,h}` — GATT services and characteristics
+- `emitter/src/main.c::on_phone_rx` — command semantics
 
-**Whenever you make a firmware change that affects the phone↔emitter BLE interface, add a `### PENDING` entry to `IOS_SYNC.md` in the SAME commit.**
-
-The phone↔emitter surface area:
-- `common/include/protocol.h` — `CMD_*` / `RSP_*` opcodes, payload sizes, packed structs
-- `emitter/src/ble_phone.{c,h}` — GATT service / characteristic UUIDs and properties
-- `emitter/src/main.c::on_phone_rx` — command/response semantics
-
-`IOS_SYNC.md` is the explicit channel between this repo and the iOS app sync routine. The routine reads pending entries *first*, applies them, then falls back to git-log heuristics for mechanical changes that didn't get a note. If your change is non-obvious and you skip the note, the routine has to guess — which usually means the non-obvious parts get done wrong.
-
-**You need a PENDING note when:**
-- Adding an opcode whose UX implication isn't obvious from the bytes
-- Changing the meaning of an existing opcode
-- A new iOS file / view / tab is required
-- The payload shape changes in a way that needs migration on the app side
-- Multi-file orchestration on the iOS side ("when X happens, do Y and Z")
-
-**You don't need a note when:**
-- Adding an opcode that mirrors an existing pattern (the routine picks these up from the diff)
-- Internal-only changes: mesh, IR protocol, vest↔emitter BLE, LED behaviour, build/devicetree, scanner tuning
-
-Entry format is documented at the top of `IOS_SYNC.md`. Keep entries terse — file paths + verbs + nouns, not paragraphs. Always commit the note alongside the firmware change so the SHA→note mapping is unambiguous.
-
-## Board target
-
-**`promicro_nrf52840`**, not the nRF52840 DK. The Pro Micro has a different LED pin (`led0 = P0.15`), no usable on-board J-Link (SWD requires probing castellated pads), a small LDO that's sensitive to concurrent radio + IR LED load, and a board-file `pwm0` claim on the LED pin that you have to disable in the receiver overlay to avoid GPIO contention.
+IR, vest↔emitter BLE, LED, build and scanner changes don't need a note. Neither do changes to the frames guns send each other, but the mesh messages a gun hands its phone (opcode `0x05`, built in `mesh_core.c::phone_emit`) are part of the interface.
 
 ## Build & flash
+
+The board is **`promicro_nrf52840`**, not the nRF52840 DK. It has no usable on-board J-Link; SWD means probing castellated pads.
 
 ```bash
 cd emitter/    # or reciever/
 west build -b promicro_nrf52840 -p
 ```
 
-The `-p` (pristine) is mandatory after any `app.overlay` or `prj.conf` change — Zephyr caches the merged devicetree and won't pick up overlay edits without it.
+Always pass `-p` after changing `app.overlay` or `prj.conf`; otherwise the edits may not be picked up.
 
-Two flash paths:
+- **UF2:** double-tap reset, then drop `build/zephyr/zephyr.uf2` on the drive. This **cannot erase NVS**.
+- **SWD (external J-Link):** `west flash --erase` also wipes NVS.
 
-```bash
-# UF2 drag-and-drop: double-tap reset to enter bootloader, then drop:
-build/zephyr/zephyr.uf2
+Because UF2 can't clear NVS, the vest deliberately forgets its pairing on every boot. Don't "fix" this by adding `settings_load()`; see the comment in `reciever/src/main.c::main()`.
 
-# SWD via west (if external J-Link attached):
-west flash --erase   # --erase wipes NVS along with app region
-```
+## Vest pairing
 
-UF2 only writes the app region — it **cannot** erase NVS. This is why the receiver firmware deliberately doesn't persist pairing across boots (see `IOS_SYNC.md` Applied section / the comment in `reciever/src/main.c::main()` near the settings init).
+The phone sends `CMD_ENTER_PAIRING`. While the trigger is held, the emitter sends **IR** frames carrying the low 2 bytes of its BLE address. The vest then accepts a BLE connection only from a matching address. §6 of the firmware spec in the iOS repo describes an older BLE-broadcast design; ignore it.
 
-## File layout
+- Pairing is a flag in the emitter, not an `emitter_state`, so re-pairing can't end a match.
+- The vest advertises the low 2 address bytes of the gun it wants (`VEST_AD_*` in `protocol.h`), and a gun connects only to a vest that names it. Flash both together: an old vest won't link to a new gun.
+- During a game the emitter repeats its full state to the vest every second, so vest commands must be safe to receive again.
 
-```
-common/include/
-  protocol.h          phone↔emitter opcodes + emitter↔vest opcodes + mesh types + packed structs
-  ir_protocol.h       IR TX/RX API (hit frames + pairing frames)
-common/src/
-  ir_protocol.c       CRC-8, PWM-driven TX, edge-counting RX with end-of-frame timeout
-emitter/src/
-  main.c              state machine, phone CMD dispatch, IR/trigger handling, vest connection orchestration
-  ble_phone.{c,h}     GATT service for phone, RSP_LOG relay (PLOG_INF/WRN/ERR macros)
-  ble_vest.{c,h}      GATT client for vest, GATT discovery state machine
-  game_state.{c,h}    health / ammo / reload / kills / deaths
-  mesh.{c,h}          Coded PHY broadcaster + observer, dedup ring, relay queue
-emitter/app.overlay   trigger button (P0.29), PWM0 → IR LED (P1.04, H0H1 high drive)
-reciever/src/
-  main.c              vest state machine, IR pairing handler, GATT command dispatch
-  vest_ble.{c,h}      GATT service for emitter (Hit TX, Cmd RX)
-reciever/app.overlay  IR RX pin (P0.29), pwm0 deliberately disabled
-```
+## Protocol rules
 
-## Wire-protocol summary
+- Multi-byte fields are little-endian. Read and write them with `sys_get_le*` / `sys_put_le*`, never by casting a buffer to a struct.
+- Use `PLOG_INF/WRN/ERR` (`ble_phone.h`) for logs that should reach the phone. Use them sparingly in latency-sensitive windows such as vest GATT discovery: a full TX queue can make iOS drop the link.
+- Mesh frames are told apart by the sending gun's Bluetooth address, boot ID and sequence number, not by player ID. The lobby host's gun hands out player IDs; a joiner has none until the host's roster lists its address.
+- Mesh messages repeat the sender's current state (counters, not events). When adding one, make it safe to receive twice and safe to miss.
 
-The full table lives in the iOS repo's `CLAUDE.md`. Key invariants when editing `protocol.h`:
+## Mesh
 
-- `CMD_*` = phone→emitter, `RSP_*` = emitter→phone (notify on the emitter TX characteristic)
-- `VEST_CMD_*` = emitter→vest (write to vest Cmd RX characteristic)
-- `MESH_*` = NRF↔NRF Coded PHY mesh
-- Multi-byte fields are little-endian
-- Packed structs (`__attribute__((packed))`) use `sys_get_le16` / `sys_put_le16` / `sys_get_le32` / `sys_put_le32` for reads/writes — never reinterpret-cast directly
-- Opcode `0x9B` (`RSP_LOG`) is the BLE-relayed firmware log channel; payload is `severity[1] + UTF-8 text`. Use the `PLOG_INF/WRN/ERR` macros in `emitter/src/ble_phone.h` for any log line that should reach the phone — they call both Zephyr `LOG_*` *and* the relay. Be sparing during latency-sensitive windows (e.g. GATT discovery against the vest): too many notifications can fill the host's TX queue and cause iOS to drop the phone link.
+The frame format and rules are at the top of `common/include/mesh_core.h`. `emitter/src/mesh.c` only does the radio, timers and locking.
 
-## Pro Micro power gotcha
+- Never wait for Bluetooth while holding the mesh lock. Received frames are handled on the system workqueue, and every phone message goes through the queue in `ble_phone.c`, which only that workqueue empties. Don't call `bt_gatt_notify` from anywhere else.
+- The scanner shares the radio between the mesh (Coded) and the vest search (1M): 80/20 with no vest linked, mesh only once one is. Call `mesh_start_scanner` whenever the vest link changes.
 
-The Pro Micro's regulator is borderline when the radio is running two concurrent connections plus the mesh scanner plus the IR LED. Symptoms are gradual rail droop, missed BLE supervision packets, and connection drops mid-pairing. Mitigations already in place:
+- Change protocol behaviour in `mesh_core.c` and run `make -C tests/mesh` before building. Add a test there for anything new.
+- The phone still gets mesh messages in the older 6-byte-header format, including hit, death and respawn events that guns no longer send each other: the gun works them out from other guns' state.
+- Timing constants (`MESH_*_MS` in `mesh_core.h`) were tuned in the simulator, not on hardware.
 
-- Receiver overlay disables `pwm0` to avoid GPIO contention on P0.15
-- IR PWM uses `pwm_set` with nanosecond timing (driver-clock independent)
-- `pairing_tx_work_handler` stops firing IR the moment `ble_vest_link_up()` is true
-- Mesh scanner is paused from `vest_conn_connected` until `on_vest_gatt_ready` completes
-- Receiver pairing is ephemeral (cleared on every boot) to make UF2-only flashing recoverable
+## Power limits
 
-If you introduce new concurrent activity (more notifications, faster timers, higher TX power), test for these failure modes on hardware before pushing.
+The Pro Micro regulator is borderline with two BLE connections, the mesh scanner and the IR LED all active. Symptoms are gradual rail droop, missed supervision packets and drops mid-pairing. Keep these mitigations:
 
-## Diagnostic instrumentation
+- `pwm0` is disabled in the receiver overlay (the board file binds it to the P0.15 LED).
+- IR pairing frames stop as soon as `ble_vest_link_up()` is true.
+- The mesh scanner stays paused from vest connect until `on_vest_gatt_ready`.
 
-`ir_protocol.c` has a 1 Hz edge-count log (`IR edges/sec: N`) so you can confirm the TSOP is producing edges even when no valid frames are received. Used during bring-up; leave in place.
+Test on hardware before pushing anything that adds concurrent activity: more notifications, faster timers or higher TX power.
 
-`emitter/src/main.c::scan_recv` logs every 32nd received advertisement with `addr`, `rssi`, `primary_phy`, `len` — useful for confirming the scanner is seeing both 1M (vest discovery) and Coded PHY (mesh) traffic.
+## Status notes
 
-Both are cheap; remove only if they ever become noisy in a real game session.
+- The multiplayer lobby/join/start flow has never run on hardware. Mesh v2 (2026-12-26) has only run in the simulator; `mesh.c` and `main.c` were compile-checked against stand-in headers, not built with the SDK.
+- With Nordic's SoftDevice Controller, check on the first two-gun test that a 120-byte mesh frame is received in one piece (see the note in `emitter/prj.conf`).
+- The `IR edges/sec` log and the every-32nd-advert `scan_recv` log are deliberate diagnostics. Leave them unless they get noisy in a real game.

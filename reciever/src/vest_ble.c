@@ -33,9 +33,9 @@ BT_GATT_SERVICE_DEFINE(vest_svc,
                            BT_GATT_PERM_NONE,
                            NULL, NULL, NULL),
     BT_GATT_CCC(NULL, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
-    /* Command RX: emitter -> vest (write-with-response) */
+    /* Command RX: emitter -> vest. The gun writes without response. */
     BT_GATT_CHARACTERISTIC(BT_UUID_VEST_CMD_RX,
-                           BT_GATT_CHRC_WRITE,
+                           BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
                            BT_GATT_PERM_WRITE,
                            NULL, on_cmd_write, NULL),
 );

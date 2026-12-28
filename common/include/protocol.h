@@ -19,12 +19,13 @@
 #define CMD_REQUEST_MESH_STATS  0x16
 #define CMD_ENTER_PAIRING       0x17
 #define CMD_UNPAIR_VEST         0x18
-#define CMD_RESPAWN             0x19
+#define CMD_RESPAWN             0x19  /* training only; in a match the gun respawns itself */
 #define CMD_RELOAD              0x1A
 #define CMD_DEBUG_FIRE          0x1B  /* no payload — synth trigger pull */
 #define CMD_DEBUG_HIT           0x1C  /* payload: shooter_id[1] (optional, default 0xFF) */
 #define CMD_BROADCAST_LOBBY_JOIN  0x1D  /* payload: lobby_code[4] + player_id[1] + username[] */
 #define CMD_BROADCAST_LOBBY_STATE 0x1E  /* payload: lobby_code[4] + N×[pid,tid,nameLen,name] */
+#define CMD_EXIT_PAIRING          0x1F  /* no payload, no ack: stop pairing, trigger shoots again */
 
 /* ===== Emitter -> Phone Opcodes (notify on TX) ===== */
 #define RSP_CONFIG_ACK          0x81
@@ -43,6 +44,7 @@
 #define RSP_RESPAWN_ACK         0x99
 #define RSP_VEST_DISCONNECTED   0x9A  /* payload: BT HCI reason (1 byte) */
 #define RSP_LOG                 0x9B  /* payload: severity (1 byte) + UTF-8 text */
+#define RSP_PLAYER_ID           0x9C  /* payload: player_id[1] team_id[1], assigned by the lobby host */
 #define RSP_STATE_UPDATE        0xA0
 #define RSP_DEATH_NOTIFY        0xA1
 
@@ -56,25 +58,37 @@
 /* 0x06 reserved (was VEST_CMD_PAIR_CONFIRM in the nonce-based design,
  * removed when pairing identity moved entirely into the IR payload). */
 
-/* ===== Mesh Message Types ===== */
+/* ===== Mesh v2: gun-to-gun frames on Coded PHY =====
+ * A frame is the manufacturer data of one extended advertisement: a 19-byte
+ * header, then the payload. The wire format is described in mesh_core.h. */
+#define MESH_COMPANY_ID         0xFFFF  /* same testing-only ID as the vest */
+#define MESH_KIND               'M'
+#define MESH_VERSION            2
+#define MESH_HDR_SIZE           19
+#define MESH_FRAME_MAX          120
+#define MESH_PAYLOAD_MAX        (MESH_FRAME_MAX - MESH_HDR_SIZE)
+#define MESH_DEFAULT_TTL        2       /* relayed twice at most: 3 hops */
+
+/* Sent between guns. */
 #define MESH_LOBBY_ANNOUNCE     0x01
 #define MESH_LOBBY_JOIN         0x02
-#define MESH_LOBBY_ACCEPT       0x03
-#define MESH_LOBBY_STATE        0x04
-#define MESH_GAME_START         0x05
+#define MESH_LOBBY_STATE        0x04    /* roster, in fragments */
+#define MESH_GAME_START         0x05    /* match config, in fragments */
 #define MESH_PLAYER_STATE       0x10
+#define MESH_GAME_END           0x13
+#define MESH_RAW                0x7F    /* CMD_BROADCAST_CODED_PHY test payload */
+
+/* Gun -> phone only. The gun works these out from PLAYER_STATE and hands them
+ * to the phone in the older 6-byte-header format (see MESH_PHONE_HDR_SIZE). */
 #define MESH_HIT_EVENT          0x11
 #define MESH_PLAYER_DEATH       0x12
-#define MESH_GAME_END           0x13
-#define MESH_SCOREBOARD         0x14
 #define MESH_PLAYER_RESPAWN     0x15
 
-/* ===== Mesh Constants ===== */
-#define MESH_HEADER_SIZE        6
-#define MESH_DEFAULT_TTL        3
-#define MESH_DEDUP_SIZE         64
-#define MESH_RELAY_JITTER_MIN   5
-#define MESH_RELAY_JITTER_MAX   30
+/* Header of a mesh message forwarded to the phone after the 0x05 opcode:
+ * type[1] origin_player_id[1] seq[2] ttl[1] payload_len[1]. */
+#define MESH_PHONE_HDR_SIZE     6
+/* Largest payload that still fits one notification at ATT MTU 247. */
+#define MESH_PHONE_PAYLOAD_MAX  237
 
 /* ===== Emitter Configuration (14 bytes, packed) ===== */
 struct emitter_config {
@@ -92,19 +106,21 @@ struct emitter_config {
 
 #define EMITTER_CONFIG_SIZE 14
 
-/* ===== Mesh Header (6 bytes, packed) ===== */
-struct mesh_header {
-    uint8_t  mesh_type;
-    uint8_t  origin_id;
-    uint16_t seq_num;
-    uint8_t  ttl;
-    uint8_t  payload_len;
-} __attribute__((packed));
+/* ===== Vest advertisement =====
+ * Manufacturer data: company_id[2] + 'V' + the low 2 address bytes of the gun
+ * this vest is paired to (or being paired to). A gun only connects to a vest
+ * that names it. 0xFFFF is the Bluetooth SIG's testing-only company ID. */
+#define VEST_AD_COMPANY_ID      0xFFFF
+#define VEST_AD_KIND            'V'
+#define VEST_AD_SIZE            5
 
-/* ===== Emitter State Machine ===== */
+/* A shot takes up to ~89 ms to send; anything faster loses shots. */
+#define MIN_FIRE_RATE_MS        100
+
+/* ===== Emitter State Machine =====
+ * Vest pairing is a separate flag, so re-pairing mid-game doesn't end it. */
 enum emitter_state {
     EMITTER_IDLE,
-    EMITTER_PAIRING,
     EMITTER_LOBBY_HOST,
     EMITTER_LOBBY_SCAN,
     EMITTER_GAME_ACTIVE,

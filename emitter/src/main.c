@@ -39,14 +39,13 @@ static struct gpio_callback trigger_cb_data;
 
 /* ===== State ===== */
 static enum emitter_state current_state = EMITTER_IDLE;
+static bool pairing;            /* trigger sends pairing frames instead of shots */
+static uint16_t respawn_time_s; /* 0 = no automatic respawn */
+static bool id_from_host;       /* player ID came from a lobby host, not the phone */
+static bool training;           /* started by CMD_START: the player shoots their own vest */
 static struct bt_conn *phone_conn;
 static struct player_identity local_player;
 static char adv_name[11] = "LT-E-0000";
-
-/* Lobby */
-static uint32_t lobby_code;
-static uint8_t  lobby_game_mode;
-static uint8_t  lobby_host_id;
 
 /* Location */
 static int32_t  current_lat;
@@ -56,11 +55,6 @@ static uint16_t current_heading;
 /* Game config storage */
 static uint8_t  game_config_raw[256];
 static uint16_t game_config_raw_len;
-
-/* Team kill tracking for scoreboard */
-static uint8_t  team_ids[MAX_TEAMS];
-static uint16_t team_kills[MAX_TEAMS];
-static uint8_t  num_teams;
 
 /* Friendly list */
 static uint8_t friendly_ids[MAX_PLAYERS];
@@ -87,10 +81,10 @@ static struct k_work ir_tx_work;
 static struct k_work_delayable pairing_tx_work;
 static struct k_work_delayable trigger_work;
 static struct k_work_delayable reload_work;
+static struct k_work_delayable respawn_work;
+static struct k_work_delayable vest_sync_work;
+static struct k_work_delayable phone_sync_work;
 static struct k_work_delayable adv_work;
-static struct k_work_delayable lobby_announce_work;
-static struct k_work_delayable player_state_work;
-static struct k_work_delayable scoreboard_work;
 static struct k_timer led_timer;
 static int led_tick;
 
@@ -129,7 +123,7 @@ static void led_timer_handler(struct k_timer *timer_id)
 
 static void phone_notify(const uint8_t *data, uint16_t len)
 {
-    ble_phone_notify(phone_conn, data, len);
+    ble_phone_notify(data, len);
 }
 
 static void phone_ack(uint8_t opcode)
@@ -171,7 +165,7 @@ static void parse_emitter_config_from_bytes(const uint8_t *data, struct emitter_
 
 static void apply_game_config(const uint8_t *data, uint16_t len)
 {
-    if (len < 10) {
+    if (len < 11) {
         return;
     }
 
@@ -180,20 +174,15 @@ static void apply_game_config(const uint8_t *data, uint16_t len)
     /* uint16_t time_limit = sys_get_le16(&data[pos]); */ pos += 2;
     /* uint16_t score_limit = sys_get_le16(&data[pos]); */ pos += 2;
     /* uint16_t loc_interval = sys_get_le16(&data[pos]); */ pos += 2;
-    /* uint16_t respawn_time = sys_get_le16(&data[pos]); */ pos += 2;
+    respawn_time_s = sys_get_le16(&data[pos]); pos += 2;
     uint8_t n_teams   = data[pos++];
     uint8_t n_players = data[pos++];
 
-    num_teams = (n_teams > MAX_TEAMS) ? MAX_TEAMS : n_teams;
     for (int i = 0; i < n_teams; i++) {
         if (pos + 2 > len) {
             return;
         }
-        if (i < MAX_TEAMS) {
-            team_ids[i] = data[pos];
-            team_kills[i] = 0;
-        }
-        pos++;
+        pos++;      /* team ID */
         uint8_t name_len = data[pos++];
         if (pos + name_len > len) {
             return;
@@ -201,10 +190,9 @@ static void apply_game_config(const uint8_t *data, uint16_t len)
         pos += name_len;
     }
 
-    /* Pass 1: adopt our host-assigned team from the roster. A joiner sets
-     * team 0 at join time; the authoritative team assignment lives in the
-     * host's config. Do this before building the friendly list so the
-     * comparison below uses the correct team. */
+    /* Pass 1: adopt our team from the roster. The lobby can change teams up
+     * to the last moment, so the config is the final word. Do this before
+     * building the friendly list so the comparison below uses the right team. */
     uint16_t scan = pos;
     for (int i = 0; i < n_players; i++) {
         if (scan + 3 > len) {
@@ -221,7 +209,6 @@ static void apply_game_config(const uint8_t *data, uint16_t len)
             local_player.team_id = tid;
         }
     }
-    mesh_set_identity(local_player.player_id, local_player.team_id);
 
     /* Pass 2: build friendly list (players on our team). */
     friendly_count = 0;
@@ -256,10 +243,9 @@ static void apply_game_config(const uint8_t *data, uint16_t len)
 }
 
 /* Shared game-start path: apply a raw game-config blob, start the local game
- * state, push friendly-list/fire to the vest, and kick off the periodic
- * broadcasts. Used by both the host's CMD_BROADCAST_GAME_CFG handler and the
- * joiner's mesh-driven self-start. Does NOT re-broadcast MESH_GAME_START — the
- * caller owns that decision (host broadcasts; joiner relies on mesh relay). */
+ * state and push friendly-list/fire to the vest. Used by both the host's
+ * CMD_BROADCAST_GAME_CFG handler and the joiner's mesh-driven start. The mesh
+ * reports this gun's state by itself once the match is on. */
 static void start_game_local(const uint8_t *cfg, uint16_t len)
 {
     if (len > sizeof(game_config_raw)) {
@@ -271,31 +257,165 @@ static void start_game_local(const uint8_t *cfg, uint16_t len)
     apply_game_config(game_config_raw, game_config_raw_len);
     game_state_start_game();
     current_state = EMITTER_GAME_ACTIVE;
+    training = false;
 
-    if (ble_vest_is_connected()) {
-        ble_vest_send_friendly_list(friendly_ids, friendly_count);
-        const struct emitter_config *cfg_active = game_state_get_config();
-        ble_vest_send_friendly_fire(cfg_active->friendly_fire);
-    }
+    pairing = false;
+    k_work_cancel_delayable(&reload_work);
+    k_work_cancel_delayable(&respawn_work);
+    k_work_reschedule(&vest_sync_work, K_NO_WAIT);
 
     send_state_update();
-    k_work_reschedule(&player_state_work, K_MSEC(3000));
-    k_work_reschedule(&scoreboard_work, K_MSEC(10000));
 }
 
-/* Registered with mesh_set_game_start_cb. Fires when a peer's MESH_GAME_START
- * arrives so a joiner's emitter self-starts the game. Runs in the BT RX
- * context (same as the relay path), so only does state mutation + GATT writes
- * already proven safe from there. The phone learns of the start via the
- * forwarded 0x05 frame and navigates itself — no ack needed here. */
+static void stop_game_local(void)
+{
+    k_work_cancel_delayable(&reload_work);
+    k_work_cancel_delayable(&respawn_work);
+    k_work_cancel_delayable(&trigger_work);
+    current_state = EMITTER_IDLE;
+}
+
+/* ===== Mesh callbacks =====
+ * These run on the system workqueue with the mesh lock held, so they must not
+ * wait for anything. Messages to the phone only go into a queue. */
+
+static void mesh_get_local_state(struct mesh_local_state *out)
+{
+    const struct emitter_config *cfg = game_state_get_config();
+    uint32_t ammo = (uint32_t)game_state_get_mag_ammo() + game_state_get_reserve_ammo();
+    uint16_t ammo_max = cfg->initial_total_ammo;
+    uint32_t pct = ammo_max > 0 ? (ammo * 100) / ammo_max : 0;
+
+    out->player_id = local_player.player_id;
+    out->team_id = local_player.team_id;
+    out->alive = (current_state == EMITTER_GAME_ACTIVE && game_state_is_alive()) ? 1 : 0;
+    out->health = game_state_get_health();
+    out->ammo_pct = pct > 100 ? 100 : (uint8_t)pct;
+    out->lat = current_lat;
+    out->lon = current_lon;
+}
+
+/* Joiner: the lobby host put this gun in its roster. Every gun used to call
+ * itself player 1; the host now hands out the IDs. */
+static void on_mesh_player_assigned(uint8_t player_id, uint8_t team_id)
+{
+    uint8_t buf[3] = { RSP_PLAYER_ID, player_id, team_id };
+
+    local_player.player_id = player_id;
+    local_player.team_id = team_id;
+    id_from_host = true;
+    PLOG_INF("Host assigned player %u, team %u", player_id, team_id);
+    phone_notify(buf, sizeof(buf));
+}
+
+/* Joiner: the host's match config arrived. The mesh only passes on a config
+ * for the lobby this gun joined. The phone learns of the start from the 0x05
+ * frame the mesh forwards right after this. */
 static void on_mesh_game_start(const uint8_t *cfg, uint16_t len)
 {
     if (current_state == EMITTER_GAME_ACTIVE || current_state == EMITTER_DEAD) {
         return;
     }
     PLOG_INF("Mesh game start: joining game");
-    k_work_cancel_delayable(&lobby_announce_work);
     start_game_local(cfg, len);
+    phone_ack(RSP_START_ACK);
+}
+
+/* The host ended the match. The phone hears it from the forwarded 0x05 frame. */
+static void on_mesh_game_end(uint8_t reason, uint8_t winning_team)
+{
+    if (current_state != EMITTER_GAME_ACTIVE && current_state != EMITTER_DEAD) {
+        return;
+    }
+    PLOG_INF("Host ended the match (reason %u, team %u)", reason, winning_team);
+    stop_game_local();
+}
+
+static void on_mesh_kill_confirmed(uint8_t victim_id)
+{
+    ARG_UNUSED(victim_id);
+    game_state_add_kill();
+}
+
+static const struct mesh_app_callbacks mesh_callbacks = {
+    .get_local_state = mesh_get_local_state,
+    .player_assigned = on_mesh_player_assigned,
+    .game_start = on_mesh_game_start,
+    .game_end = on_mesh_game_end,
+    .kill_confirmed = on_mesh_kill_confirmed,
+};
+
+/* ===== Vest Sync =====
+ * Repeats the full game state to the vest once a second, so one that dropped
+ * out and reconnected goes back to reporting hits. */
+static void vest_sync_handler(struct k_work *work)
+{
+    if (current_state != EMITTER_GAME_ACTIVE && current_state != EMITTER_DEAD) {
+        return;
+    }
+    if (ble_vest_is_connected()) {
+        ble_vest_send_friendly_fire(game_state_get_config()->friendly_fire);
+        ble_vest_send_friendly_list(friendly_ids, friendly_count);
+        if (current_state == EMITTER_DEAD) {
+            ble_vest_send_death();
+        } else {
+            ble_vest_send_respawn();
+        }
+    }
+    k_work_reschedule(&vest_sync_work, K_SECONDS(1));
+}
+
+/* ===== Respawn ===== */
+
+static void respawn(void)
+{
+    k_work_cancel_delayable(&reload_work);
+    game_state_respawn();
+    current_state = EMITTER_GAME_ACTIVE;
+    k_work_reschedule(&vest_sync_work, K_NO_WAIT);
+
+    mesh_state_changed();
+    phone_ack(RSP_RESPAWN_ACK);
+    send_state_update();
+}
+
+/* Runs on the gun, so it still happens with the phone locked or gone. */
+static void respawn_work_handler(struct k_work *work)
+{
+    if (current_state == EMITTER_DEAD) {
+        respawn();
+    }
+}
+
+/* ===== Phone Sync ===== */
+
+static bool send_vest_paired(void)
+{
+    uint8_t buf[7] = { RSP_VEST_PAIRED };
+    if (!ble_vest_is_connected() || !ble_vest_get_active_mac(&buf[1])) {
+        return false;
+    }
+    phone_notify(buf, sizeof(buf));
+    return true;
+}
+
+/* A phone that just connected (or came back) learns the current state here.
+ * Sent once it has subscribed; anything earlier is silently lost. */
+static void phone_sync_handler(struct k_work *work)
+{
+    if (!send_vest_paired()) {
+        uint8_t buf[2] = { RSP_VEST_DISCONNECTED, 0 };
+        phone_notify(buf, sizeof(buf));
+    }
+    if (current_state == EMITTER_GAME_ACTIVE || current_state == EMITTER_DEAD) {
+        phone_ack(RSP_START_ACK);
+        send_state_update();
+    }
+}
+
+static void on_phone_subscribed(void)
+{
+    k_work_reschedule(&phone_sync_work, K_MSEC(50));
 }
 
 /* ===== Vest Hit Callback ===== */
@@ -330,24 +450,33 @@ static void on_vest_hit(uint16_t packet_id, uint8_t shooter_id,
         return;
     }
 
+    /* In a match, your own shot bouncing back into your vest doesn't count.
+     * It was acked above, so the vest stops resending it. */
+    if (!training && shooter_id == local_player.player_id) {
+        return;
+    }
+
     const struct emitter_config *cfg = game_state_get_config();
     uint8_t damage = cfg->damage;
 
     bool died = game_state_apply_hit(damage);
     send_state_update();
 
-    mesh_broadcast_hit_event(shooter_id, local_player.player_id,
-                             damage, game_state_get_health(), 0);
-
     if (died) {
         current_state = EMITTER_DEAD;
-        ble_vest_send_death();
+        k_work_cancel_delayable(&reload_work);
+        k_work_reschedule(&vest_sync_work, K_NO_WAIT);
+        if (respawn_time_s > 0) {
+            k_work_reschedule(&respawn_work, K_SECONDS(respawn_time_s));
+        }
         send_death_notify(shooter_id);
-        mesh_broadcast_player_death(local_player.player_id, shooter_id,
-                                    game_state_get_kills(),
-                                    game_state_get_deaths(), 3);
-        k_work_cancel_delayable(&player_state_work);
-        k_work_cancel_delayable(&scoreboard_work);
+    }
+
+    /* The mesh keeps the running totals (hits, deaths per killer) and repeats
+     * them in every state report, so a lost frame only delays the news. */
+    mesh_local_hit(shooter_id, damage);
+    if (died) {
+        mesh_local_death(shooter_id);
     }
 }
 
@@ -384,13 +513,13 @@ static void ir_tx_work_handler(struct k_work *work)
 }
 
 /* Fires one pairing IR frame, then reschedules itself while the trigger
- * is still held in EMITTER_PAIRING. Runs on the cooperative IR workqueue
+ * is still held in pairing mode. Runs on the cooperative IR workqueue
  * so the ~120 ms blocking TX doesn't stall the system workqueue and
  * keeps deterministic pulse timing.
  */
 static void pairing_tx_work_handler(struct k_work *work)
 {
-    if (current_state != EMITTER_PAIRING) {
+    if (!pairing) {
         return;
     }
     if (gpio_pin_get_dt(&trigger) != 1) {
@@ -426,12 +555,8 @@ static void pairing_tx_work_handler(struct k_work *work)
  */
 static void on_vest_gatt_ready(void)
 {
-    uint8_t vmac[6];
-    if (ble_vest_get_active_mac(vmac)) {
-        uint8_t buf[7];
-        buf[0] = RSP_VEST_PAIRED;
-        memcpy(&buf[1], vmac, 6);
-        phone_notify(buf, 7);
+    pairing = false;
+    if (send_vest_paired()) {
         PLOG_INF("Vest paired, notified phone");
     } else {
         PLOG_WRN("GATT ready but no active vest MAC — not sending RSP_VEST_PAIRED");
@@ -443,32 +568,25 @@ static void on_vest_gatt_ready(void)
      * against two active connections during the GATT-discovery window.
      */
     mesh_start_scanner();
+
+    k_work_reschedule(&vest_sync_work, K_NO_WAIT);
 }
 
 /* ===== Trigger Handling ===== */
 
 static void trigger_work_handler(struct k_work *work)
 {
-    int raw = gpio_pin_get_raw(trigger.port, trigger.pin);
     bool pressed = (gpio_pin_get_dt(&trigger) == 1);
-
-    /* Diagnostic: prints raw physical pin level (0/1, polarity-agnostic)
-     * and the logical "pressed" reading after polarity flag is applied.
-     * Lets us figure out the right ACTIVE_HIGH/LOW + PULL_UP/DOWN combo
-     * from observed behavior rather than guessing. Remove once trigger
-     * config is dialed in.
-     */
-    PLOG_INF("trigger: raw=%d pressed=%d", raw, pressed);
 
     if (!pressed) {
         trigger_ready = true;
         return;
     }
 
-    if (current_state == EMITTER_PAIRING) {
+    if (pairing) {
         /* Fire IR pairing frames while the trigger is held. The handler
          * reschedules itself until the trigger releases or we leave
-         * EMITTER_PAIRING. Submitting again while already pending is a
+         * pairing mode. Submitting again while already pending is a
          * no-op, so repeated trigger-press IRQs are harmless.
          */
         k_work_reschedule_for_queue(&ir_tx_q, &pairing_tx_work, K_NO_WAIT);
@@ -529,49 +647,6 @@ static void reload_work_handler(struct k_work *work)
     send_state_update();
 }
 
-/* ===== Periodic Broadcasts ===== */
-
-static void lobby_announce_handler(struct k_work *work)
-{
-    if (current_state != EMITTER_LOBBY_HOST) {
-        return;
-    }
-    mesh_broadcast_lobby_announce(lobby_code, lobby_game_mode,
-                                  local_player.username, 1);
-    k_work_reschedule(&lobby_announce_work, K_MSEC(500));
-}
-
-static void player_state_handler(struct k_work *work)
-{
-    if (current_state != EMITTER_GAME_ACTIVE) {
-        return;
-    }
-
-    const struct emitter_config *cfg = game_state_get_config();
-    uint16_t mag = game_state_get_mag_ammo();
-    uint16_t res = game_state_get_reserve_ammo();
-    uint16_t total_max = cfg->initial_total_ammo;
-    uint8_t ammo_pct = total_max > 0 ? (uint8_t)((((uint32_t)mag + res) * 100) / total_max) : 0;
-
-    mesh_broadcast_player_state(local_player.player_id, local_player.team_id,
-                                current_lat, current_lon,
-                                game_state_get_health(), ammo_pct,
-                                game_state_is_alive() ? 1 : 0,
-                                game_state_get_kills(),
-                                game_state_get_deaths());
-
-    k_work_reschedule(&player_state_work, K_MSEC(3000));
-}
-
-static void scoreboard_handler(struct k_work *work)
-{
-    if (current_state != EMITTER_GAME_ACTIVE && current_state != EMITTER_DEAD) {
-        return;
-    }
-    mesh_broadcast_scoreboard(num_teams, team_ids, team_kills);
-    k_work_reschedule(&scoreboard_work, K_MSEC(10000));
-}
-
 /* ===== Phone Command Handler ===== */
 
 static void on_phone_rx(const uint8_t *data, uint16_t len)
@@ -593,19 +668,20 @@ static void on_phone_rx(const uint8_t *data, uint16_t len)
         break;
 
     case CMD_START:
+        /* Training: no teams, no mesh, and the phone decides when to respawn. */
+        mesh_leave();
+        training = true;
+        friendly_count = 0;
+        respawn_time_s = 0;
+        pairing = false;
+        k_work_cancel_delayable(&reload_work);
+        k_work_cancel_delayable(&respawn_work);
         game_state_start_game();
         current_state = EMITTER_GAME_ACTIVE;
-
-        if (ble_vest_is_connected()) {
-            ble_vest_send_friendly_list(friendly_ids, friendly_count);
-            const struct emitter_config *cfg = game_state_get_config();
-            ble_vest_send_friendly_fire(cfg->friendly_fire);
-        }
+        k_work_reschedule(&vest_sync_work, K_NO_WAIT);
 
         phone_ack(RSP_START_ACK);
         send_state_update();
-        k_work_reschedule(&player_state_work, K_MSEC(3000));
-        k_work_reschedule(&scoreboard_work, K_MSEC(10000));
         break;
 
     case CMD_AMMO_INCREASE:
@@ -618,11 +694,11 @@ static void on_phone_rx(const uint8_t *data, uint16_t len)
         break;
 
     case CMD_GAME_OVER:
-        k_work_cancel_delayable(&player_state_work);
-        k_work_cancel_delayable(&scoreboard_work);
-        k_work_cancel_delayable(&reload_work);
-        k_work_cancel_delayable(&trigger_work);
-        current_state = EMITTER_IDLE;
+        /* The host's gun tells every other gun; anyone else just leaves. The
+         * phone doesn't say why the match ended, so report "manual" and no
+         * winner: each phone works out the result from the scores. */
+        mesh_match_end(2, 0xFF);
+        stop_game_local();
         phone_ack(RSP_GAME_OVER_ACK);
         break;
 
@@ -635,13 +711,15 @@ static void on_phone_rx(const uint8_t *data, uint16_t len)
 
     case CMD_SET_PLAYER_INFO:
         if (len >= 3) {
-            local_player.player_id = data[1];
-            local_player.team_id = data[2];
+            /* Once a lobby host has assigned this gun an ID, that one stands. */
+            if (!id_from_host) {
+                local_player.player_id = data[1];
+                local_player.team_id = data[2];
+            }
             uint8_t name_len = len - 3;
             if (name_len > MAX_USERNAME_LEN) name_len = MAX_USERNAME_LEN;
             memcpy(local_player.username, &data[3], name_len);
             local_player.username[name_len] = '\0';
-            mesh_set_identity(local_player.player_id, local_player.team_id);
             LOG_INF("Player: id=%d team=%d name=%s",
                     local_player.player_id, local_player.team_id, local_player.username);
             phone_ack(RSP_PLAYER_INFO_ACK);
@@ -650,55 +728,69 @@ static void on_phone_rx(const uint8_t *data, uint16_t len)
 
     case CMD_START_LOBBY_HOST:
         if (len >= 7) {
-            lobby_code = sys_get_le32(&data[1]);
-            lobby_game_mode = data[5];
-            lobby_host_id = data[6];
+            /* The host keeps the ID its phone gave it; joiners get theirs
+             * from this gun. The mesh announces the lobby until it ends. */
+            local_player.player_id = data[6];
+            id_from_host = false;
             current_state = EMITTER_LOBBY_HOST;
-            k_work_reschedule(&lobby_announce_work, K_NO_WAIT);
+            mesh_lobby_host(sys_get_le32(&data[1]), data[5], data[6],
+                            local_player.username);
             phone_ack(RSP_LOBBY_HOST_ACK);
         }
         break;
 
     case CMD_START_LOBBY_SCAN:
         current_state = EMITTER_LOBBY_SCAN;
+        id_from_host = false;
+        mesh_lobby_scan();
         phone_ack(RSP_LOBBY_SCAN_ACK);
         break;
 
     case CMD_STOP_LOBBY:
-        k_work_cancel_delayable(&lobby_announce_work);
         current_state = EMITTER_IDLE;
+        id_from_host = false;
+        mesh_leave();
         break;
 
     case CMD_BROADCAST_GAME_CFG:
+        if (len - 1 > MESH_PHONE_PAYLOAD_MAX) {
+            /* A joiner's gun couldn't pass this on to its phone, so the guns
+             * would start and the phones wouldn't. Refuse it. The app leaves
+             * player names out of the config, which keeps the largest match
+             * it can set up well below this. */
+            PLOG_ERR("Match config too long (%u bytes, max %u)",
+                     len - 1, MESH_PHONE_PAYLOAD_MAX);
+            break;
+        }
         if (len > 1) {
-            k_work_cancel_delayable(&lobby_announce_work);
             start_game_local(&data[1], len - 1);
-            mesh_broadcast_game_start(game_config_raw, game_config_raw_len, 5);
+            mesh_match_start(game_config_raw, game_config_raw_len);
             phone_ack(RSP_GAME_CFG_ACK);
         }
         break;
 
     case CMD_BROADCAST_LOBBY_JOIN:
-        /* Joiner: re-broadcast our join over the mesh so the host's emitter
-         * forwards it up to the host phone. Layout: lobby_code[4] + pid[1] +
-         * username[]. */
+        /* Joiner: ask the lobby's host for a place. The mesh repeats the
+         * request until the host's roster lists this gun, then reports the
+         * player ID through on_mesh_player_assigned. Layout: lobby_code[4] +
+         * pid[1] + username[]; the pid is ignored, since the host chooses it. */
         if (len >= 6) {
             uint32_t code = sys_get_le32(&data[1]);
-            uint8_t pid = data[5];
             char name[MAX_USERNAME_LEN + 1];
             uint8_t name_len = len - 6;
             if (name_len > MAX_USERNAME_LEN) name_len = MAX_USERNAME_LEN;
             memcpy(name, &data[6], name_len);
             name[name_len] = '\0';
-            mesh_broadcast_lobby_join(code, pid, name);
+            id_from_host = false;
+            mesh_lobby_join(code, name);
         }
         break;
 
     case CMD_BROADCAST_LOBBY_STATE:
-        /* Host: broadcast the roster so joiners sync their player list.
-         * Payload is already in MESH_LOBBY_STATE layout. */
+        /* Host: the phone's roster. The mesh adds each player's gun address
+         * and repeats it to the lobby. */
         if (len > 1) {
-            mesh_broadcast_lobby_state(&data[1], len - 1, 3);
+            mesh_lobby_set_roster(&data[1], len - 1);
         }
         break;
 
@@ -711,14 +803,30 @@ static void on_phone_rx(const uint8_t *data, uint16_t len)
         }
         break;
 
-    case CMD_REQUEST_MESH_STATS:
+    case CMD_REQUEST_MESH_STATS: {
+        struct mesh_stats st;
+
+        mesh_get_stats(&st);
+        PLOG_INF("Mesh rx: %u new, %u dup, %u bad, %u other game",
+                 st.rx_ok, st.rx_dup, st.rx_bad, st.rx_other_game);
+        PLOG_INF("Mesh tx: %u own, %u relayed, %u relays cancelled, %u dropped",
+                 st.tx_orig, st.tx_relay, st.relay_cancelled,
+                 st.tx_dropped + st.relay_dropped);
         phone_ack(RSP_MESH_STATS_ACK);
         break;
+    }
 
     case CMD_ENTER_PAIRING:
-        current_state = EMITTER_PAIRING;
         phone_ack(RSP_PAIRING_ACK);
+        if (send_vest_paired()) {
+            break;
+        }
+        pairing = true;
         PLOG_INF("Pairing mode: shoot the vest (addr_lsbs=0x%04x)", emitter_addr_lsbs);
+        break;
+
+    case CMD_EXIT_PAIRING:
+        pairing = false;
         break;
 
     case CMD_UNPAIR_VEST:
@@ -732,19 +840,11 @@ static void on_phone_rx(const uint8_t *data, uint16_t len)
         break;
 
     case CMD_RESPAWN:
-        if (current_state == EMITTER_DEAD) {
-            game_state_respawn();
-            current_state = EMITTER_GAME_ACTIVE;
-
-            if (ble_vest_is_connected()) {
-                ble_vest_send_respawn();
-            }
-
-            mesh_broadcast_player_respawn(local_player.player_id, 3);
-            phone_ack(RSP_RESPAWN_ACK);
-            send_state_update();
-            k_work_reschedule(&player_state_work, K_MSEC(3000));
-            k_work_reschedule(&scoreboard_work, K_MSEC(10000));
+        /* Also works while alive, for a training reset. Ignored when the gun's
+         * own respawn timer is in charge. */
+        if (respawn_time_s == 0 &&
+            (current_state == EMITTER_DEAD || current_state == EMITTER_GAME_ACTIVE)) {
+            respawn();
         }
         break;
 
@@ -829,39 +929,13 @@ static void scan_recv(const struct bt_le_scan_recv_info *info, struct net_buf_si
     }
 
     /* Vest discovery on 1M PHY (during pairing or reconnection) */
-    if (current_state == EMITTER_PAIRING || !ble_vest_is_connected()) {
+    if (!ble_vest_link_up()) {
         ble_vest_on_scan_result(info->addr, info->rssi, buf);
     }
 
-    /* Mesh ingest is restricted to Coded PHY — our mesh broadcasts go out
-     * on Coded only, and the 1M band is dominated by unrelated iBeacons
-     * and OS-level adverts. If we let 1M traffic through, every nearby
-     * Apple device's adv gets misparsed as a mesh packet, dedup-cached,
-     * and forwarded to the phone over GATT — saturating the BT host's
-     * notify queue and blocking downstream GATT operations.
-     *
-     * Also: buf->data is the full BLE AD-record blob, not the raw mesh
-     * payload. We need to walk records and pull out the
-     * BT_DATA_MANUFACTURER_DATA contents (where mesh.c puts our header
-     * via BT_DATA(BT_DATA_MANUFACTURER_DATA, ...)).
-     */
-    if (phone_conn && info->primary_phy == BT_GAP_LE_PHY_CODED) {
-        const uint8_t *d = buf->data;
-        uint16_t pos = 0;
-        while (pos + 1 < buf->len) {
-            uint8_t ad_len = d[pos];
-            if (ad_len == 0 || pos + 1 + ad_len > buf->len) {
-                break;
-            }
-            uint8_t ad_type = d[pos + 1];
-            if (ad_type == BT_DATA_MANUFACTURER_DATA && ad_len >= 1) {
-                uint16_t payload_len = ad_len - 1;
-                mesh_process_received(&d[pos + 2], payload_len, info->rssi);
-                break;
-            }
-            pos += ad_len + 1;
-        }
-    }
+    /* The mesh takes Coded PHY adverts only, and works with or without a
+     * phone connected: a gun relays for the others either way. */
+    mesh_on_scan(info, buf);
 }
 
 static struct bt_le_scan_cb scan_callbacks = {
@@ -912,22 +986,8 @@ static void connected(struct bt_conn *conn, uint8_t err)
     LOG_INF("Phone connected: %s", addr_str);
 
     phone_conn = bt_conn_ref(conn);
-    mesh_set_phone_conn(phone_conn);
-    ble_phone_log_set_conn(phone_conn);
+    ble_phone_set_conn(phone_conn);
     gpio_pin_set_dt(&status_led, 1);
-
-    /* If a vest is already paired to us, the phone never saw the original
-     * RSP_VEST_PAIRED notification — it was dropped because phone_conn was
-     * NULL at the time. Re-send it now so the app can render vest state.
-     */
-    uint8_t vmac[6];
-    if (ble_vest_get_active_mac(vmac)) {
-        uint8_t buf[7];
-        buf[0] = RSP_VEST_PAIRED;
-        memcpy(&buf[1], vmac, 6);
-        phone_notify(buf, 7);
-        PLOG_INF("Re-notified phone of already-paired vest");
-    }
 }
 
 static void disconnected(struct bt_conn *conn, uint8_t reason)
@@ -936,8 +996,8 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
         LOG_INF("Phone disconnected (reason %d)", reason);
         bt_conn_unref(phone_conn);
         phone_conn = NULL;
-        mesh_set_phone_conn(NULL);
-        ble_phone_log_set_conn(NULL);
+        pairing = false;
+        ble_phone_set_conn(NULL);
         gpio_pin_set_dt(&status_led, 0);
         k_work_reschedule(&adv_work, K_MSEC(100));
     }
@@ -968,15 +1028,15 @@ static void bt_ready(int err)
         emitter_addr_lsbs = (uint16_t)addrs[0].a.val[0] |
                             ((uint16_t)addrs[0].a.val[1] << 8);
     }
+    ble_vest_set_local_addr_lsbs(emitter_addr_lsbs);
     bt_set_name(adv_name);
     LOG_INF("Device name: %s (addr_lsbs=0x%04x)", adv_name, emitter_addr_lsbs);
 
     start_advertising();
 
-    /* Coded PHY mesh setup */
-    mesh_create_coded_adv_set();
+    /* Coded PHY mesh setup: creates its advertising set and starts the scanner. */
     bt_le_scan_cb_register(&scan_callbacks);
-    mesh_start_scanner();
+    mesh_radio_start();
 }
 
 /* ===== Settings (NVS persistence) ===== */
@@ -1019,10 +1079,10 @@ int main(void)
     k_work_init_delayable(&pairing_tx_work, pairing_tx_work_handler);
     k_work_init_delayable(&trigger_work, trigger_work_handler);
     k_work_init_delayable(&reload_work, reload_work_handler);
+    k_work_init_delayable(&respawn_work, respawn_work_handler);
+    k_work_init_delayable(&vest_sync_work, vest_sync_handler);
+    k_work_init_delayable(&phone_sync_work, phone_sync_handler);
     k_work_init_delayable(&adv_work, adv_work_handler);
-    k_work_init_delayable(&lobby_announce_work, lobby_announce_handler);
-    k_work_init_delayable(&player_state_work, player_state_handler);
-    k_work_init_delayable(&scoreboard_work, scoreboard_handler);
 
     /* LED timer */
     k_timer_init(&led_timer, led_timer_handler, NULL);
@@ -1035,8 +1095,7 @@ int main(void)
     game_state_init();
 
     /* Mesh */
-    mesh_init();
-    mesh_set_game_start_cb(on_mesh_game_start);
+    mesh_init(&mesh_callbacks);
 
     /* Vest BLE central */
     ble_vest_init(on_vest_hit, on_vest_connected, on_vest_disconnected,
@@ -1048,7 +1107,7 @@ int main(void)
     settings_load();
 
     /* Phone BLE peripheral */
-    ble_phone_init(on_phone_rx);
+    ble_phone_init(on_phone_rx, on_phone_subscribed);
     bt_enable(bt_ready);
 
     return 0;

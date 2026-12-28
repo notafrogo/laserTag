@@ -23,6 +23,9 @@ void ble_vest_init(ble_vest_hit_cb_t hit_cb,
                    ble_vest_disconnected_cb_t disconnected_cb,
                    ble_vest_ready_cb_t ready_cb);
 
+/* The low 2 bytes of our own BLE address; a vest advertises the pair it wants. */
+void ble_vest_set_local_addr_lsbs(uint16_t lsbs);
+
 /* Called from main scan callback when a 1M advertisement is received */
 void ble_vest_on_scan_result(const bt_addr_le_t *addr, int8_t rssi,
                              struct net_buf_simple *buf);
