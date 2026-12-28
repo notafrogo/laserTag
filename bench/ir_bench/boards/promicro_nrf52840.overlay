@@ -1,0 +1,35 @@
+/* Pro Micro nRF52840 (the old prototype boards): LED gate on P1.04, sensor on
+ * P0.29, as in the game firmware. Shell over USB serial: see
+ * promicro_nrf52840.conf. Untested. */
+/ {
+    chosen {
+        zephyr,shell-uart = &cdc_acm_uart0;
+    };
+
+    zephyr,user {
+        ir-pwm = <&pwm1>;
+        ir-led-gpios = <&gpio1 4 GPIO_ACTIVE_HIGH>;
+        ir-timer = <&timer2>;
+        ir-sensor-gpios = <&gpio0 29 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+        ir-carrier-hz = <38000>;
+    };
+};
+
+&zephyr_udc0 {
+    cdc_acm_uart0: cdc_acm_uart0 {
+        compatible = "zephyr,cdc-acm-uart";
+    };
+};
+
+/* The board binds pwm0 to the P0.15 LED. */
+&pwm0 {
+    status = "disabled";
+};
+
+&pwm1 {
+    status = "disabled";
+};
+
+&timer2 {
+    status = "disabled";
+};

@@ -7,8 +7,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-typedef void (*ble_vest_hit_cb_t)(uint16_t packet_id, uint8_t shooter_id,
-                                  uint8_t weapon_id, uint8_t team_id);
+/* One IR message the vest heard (VEST_IR_PAYLOAD_SIZE in protocol.h). Runs
+ * on the Bluetooth receive thread: copy it and return. */
+typedef void (*ble_vest_hit_cb_t)(uint16_t packet_id, uint16_t word, uint8_t sensors);
 typedef void (*ble_vest_connected_cb_t)(const uint8_t *vest_mac);
 typedef void (*ble_vest_disconnected_cb_t)(uint8_t reason);
 /* Fired once GATT discovery + subscription have completed and the link

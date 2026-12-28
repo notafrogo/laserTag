@@ -24,10 +24,11 @@
 #define S_HITS      5
 #define S_SHOOTER   7
 #define S_DAMAGE    8
-#define S_LAT       9
-#define S_LON       13
-#define S_NKILLERS  17
-#define S_FIXED     18
+#define S_WEAPON    9
+#define S_LAT       10
+#define S_LON       14
+#define S_NKILLERS  18
+#define S_FIXED     19
 #define S_FLAG_ALIVE 0x01
 
 #define ROSTER_ENTRY_MIN (3 + MESH_ADDR_LEN)    /* pid, team, addr, name_len */
@@ -295,6 +296,7 @@ static void send_state(struct mesh_core *m, uint32_t now)
     put_le16(m->hits, &p[S_HITS]);
     p[S_SHOOTER] = m->last_shooter;
     p[S_DAMAGE] = m->last_damage;
+    p[S_WEAPON] = me.weapon;
     put_le32((uint32_t)me.lat, &p[S_LAT]);
     put_le32((uint32_t)me.lon, &p[S_LON]);
     for (int k = 0; k <= MESH_MAX_PID; k++) {
@@ -452,6 +454,8 @@ static void session_reset(struct mesh_core *m)
     m->rx_roster.active = false;
     m->rx_cfg.active = false;
     m->end_left = 0;
+    m->time_limit_s = 0;
+    m->score_limit = 0;
     for (int t = 0; t < MESH_T_COUNT; t++) {
         timer_off(m, t);
     }
@@ -469,6 +473,7 @@ static void match_reset(struct mesh_core *m)
 
         p->player_id = 0;
         p->team_id = 0;
+        p->weapon = MESH_WEAPON_UNKNOWN;
         p->phone_dead = false;
         p->state_heard = false;
         p->hits = 0;
@@ -498,6 +503,7 @@ void mesh_core_lobby_host(struct mesh_core *m, uint32_t now, uint32_t code,
                           uint8_t game_mode, uint8_t host_pid, const char *name)
 {
     session_reset(m);
+    m->result_valid = false;
     m->phase = MESH_HOST;
     m->is_host = true;
     m->game_id = code;
@@ -559,6 +565,7 @@ void mesh_core_lobby_roster(struct mesh_core *m, uint32_t now,
 void mesh_core_lobby_scan(struct mesh_core *m)
 {
     session_reset(m);
+    m->result_valid = false;
     m->phase = MESH_SCAN;
 }
 
@@ -566,6 +573,7 @@ void mesh_core_lobby_join(struct mesh_core *m, uint32_t now, uint32_t code,
                           const char *name)
 {
     session_reset(m);
+    m->result_valid = false;
     m->phase = MESH_JOINING;
     m->game_id = code;
     set_name(m, name);
@@ -731,11 +739,49 @@ void mesh_core_match_start(struct mesh_core *m, uint32_t now,
     m->cfg.rev++;
     m->cfg_sends = 0;
     m->phase = MESH_MATCH;
+    m->match_started = now;
+    m->result_valid = false;
     match_reset(m);
+    timer_set(m, MESH_T_CLOCK, now + MESH_CLOCK_MS);
     timer_off(m, MESH_T_ANNOUNCE);
     timer_off(m, MESH_T_ROSTER);
     timer_set(m, MESH_T_CFG, now);
     timer_set(m, MESH_T_STATE, now + 500 + rnd(m, 1000));
+}
+
+static uint8_t leader(const struct mesh_core *m);
+static void check_limits(struct mesh_core *m, uint32_t now);
+
+static void keep_result(struct mesh_core *m, uint8_t reason, uint8_t team)
+{
+    m->result_valid = true;
+    m->result[0] = reason;
+    m->result[1] = team;
+}
+
+/* Host only. */
+static void end_match(struct mesh_core *m, uint32_t now, uint8_t reason,
+                      uint8_t winning_team, bool tell_self)
+{
+    if (winning_team == MESH_TEAM_AUTO) {
+        winning_team = leader(m);
+    }
+    for (int t = 0; t < MESH_T_COUNT; t++) {
+        timer_off(m, t);
+    }
+    m->phase = MESH_ENDED;
+    m->end_reason = reason;
+    m->end_team = winning_team;
+    m->end_left = MESH_END_REPEATS;
+    m->ended_at = now;
+    m->last_end_reply = now;
+    timer_set(m, MESH_T_END, now);
+    keep_result(m, reason, winning_team);
+    /* The host's phone hears the result from its own gun, like the others. */
+    phone_emit(m, MESH_GAME_END, m->my_pid, m->result, 2);
+    if (tell_self) {
+        m->plat->game_end(m->ctx, reason, winning_team);
+    }
 }
 
 void mesh_core_match_end(struct mesh_core *m, uint32_t now,
@@ -748,16 +794,15 @@ void mesh_core_match_end(struct mesh_core *m, uint32_t now,
         session_reset(m);
         return;
     }
-    for (int t = 0; t < MESH_T_COUNT; t++) {
-        timer_off(m, t);
-    }
-    m->phase = MESH_ENDED;
-    m->end_reason = reason;
-    m->end_team = winning_team;
-    m->end_left = MESH_END_REPEATS;
-    m->ended_at = now;
-    m->last_end_reply = now;
-    timer_set(m, MESH_T_END, now);
+    end_match(m, now, reason, winning_team, false);
+}
+
+void mesh_core_set_limits(struct mesh_core *m, uint32_t now,
+                          uint16_t time_limit_s, uint16_t score_limit)
+{
+    (void)now;
+    m->time_limit_s = time_limit_s;
+    m->score_limit = score_limit;
 }
 
 void mesh_core_state_changed(struct mesh_core *m, uint32_t now)
@@ -802,6 +847,7 @@ void mesh_core_local_death(struct mesh_core *m, uint32_t now, uint8_t killer_id)
         m->deaths_by[k]++;
     }
     mesh_core_state_changed(m, now);
+    check_limits(m, now);
 }
 
 void mesh_core_send_raw(struct mesh_core *m, uint32_t now,
@@ -838,6 +884,124 @@ static uint16_t kills_of(const struct mesh_core *m, uint8_t pid, uint8_t team,
     return kills;
 }
 
+/* ===== Score and result ===== */
+
+uint16_t mesh_core_team_score(const struct mesh_core *m, uint8_t team)
+{
+    struct mesh_local_state me;
+    uint32_t score = 0;
+
+    m->plat->get_local_state(m->ctx, &me);
+    if (me.player_id && me.team_id == team) {
+        score += kills_of(m, me.player_id, team, &me);
+    }
+    for (int i = 0; i < MESH_MAX_PEERS; i++) {
+        const struct mesh_peer *p = &m->peers[i];
+
+        if (p->used && p->player_id && p->player_id != me.player_id &&
+            p->team_id == team && p->state_heard) {
+            score += kills_of(m, p->player_id, team, &me);
+        }
+    }
+    return score > UINT16_MAX ? UINT16_MAX : (uint16_t)score;
+}
+
+/* Teams in this match: from the roster on the host, plus whoever reported. */
+static uint32_t teams_present(const struct mesh_core *m)
+{
+    struct mesh_local_state me;
+    uint32_t mask = 0;
+
+    m->plat->get_local_state(m->ctx, &me);
+    if (me.team_id < 32) {
+        mask |= 1u << me.team_id;
+    }
+    for (uint16_t pos = 0; pos + ROSTER_ENTRY_MIN <= m->roster.len;
+         pos += ROSTER_ENTRY_MIN + m->roster.data[pos + 2 + MESH_ADDR_LEN]) {
+        uint8_t team = m->roster.data[pos + 1];
+
+        if (team < 32) {
+            mask |= 1u << team;
+        }
+    }
+    for (int i = 0; i < MESH_MAX_PEERS; i++) {
+        const struct mesh_peer *p = &m->peers[i];
+
+        if (p->used && p->player_id && p->state_heard && p->team_id < 32) {
+            mask |= 1u << p->team_id;
+        }
+    }
+    return mask;
+}
+
+static uint8_t leader(const struct mesh_core *m)
+{
+    uint32_t mask = teams_present(m);
+    int32_t best = -1;
+    uint8_t team = MESH_NO_TEAM;
+
+    for (uint8_t t = 0; t < 32; t++) {
+        if (!(mask & (1u << t))) {
+            continue;
+        }
+        int32_t s = mesh_core_team_score(m, t);
+
+        if (s > best) {
+            best = s;
+            team = t;
+        } else if (s == best) {
+            team = MESH_NO_TEAM;    /* a tie for first is a draw */
+        }
+    }
+    return team;
+}
+
+uint8_t mesh_core_leading_team(const struct mesh_core *m)
+{
+    return leader(m);
+}
+
+/* Host: end the match if a limit is reached. */
+static void check_limits(struct mesh_core *m, uint32_t now)
+{
+    if (!m->is_host || m->phase != MESH_MATCH) {
+        return;
+    }
+    if (m->score_limit > 0) {
+        uint32_t mask = teams_present(m);
+
+        for (uint8_t t = 0; t < 32; t++) {
+            if ((mask & (1u << t)) && mesh_core_team_score(m, t) >= m->score_limit) {
+                end_match(m, now, MESH_END_SCORE, MESH_TEAM_AUTO, true);
+                return;
+            }
+        }
+    }
+    if (m->time_limit_s > 0 &&
+        (uint32_t)(now - m->match_started) >= (uint32_t)m->time_limit_s * 1000u) {
+        end_match(m, now, MESH_END_TIME, MESH_TEAM_AUTO, true);
+    }
+}
+
+uint8_t mesh_core_peer_weapon(const struct mesh_core *m, uint8_t player_id)
+{
+    for (int i = 0; i < MESH_MAX_PEERS; i++) {
+        const struct mesh_peer *p = &m->peers[i];
+
+        if (p->used && p->state_heard && p->player_id == player_id) {
+            return p->weapon;
+        }
+    }
+    return MESH_WEAPON_UNKNOWN;
+}
+
+void mesh_core_resend_result(struct mesh_core *m)
+{
+    if (m->result_valid) {
+        phone_emit(m, MESH_GAME_END, m->is_host ? m->my_pid : 0, m->result, 2);
+    }
+}
+
 /* Another player's state. Compare it with what we knew, tell the phone what
  * changed, and keep the highest counters. */
 static void on_state(struct mesh_core *m, struct mesh_peer *peer,
@@ -860,6 +1024,7 @@ static void on_state(struct mesh_core *m, struct mesh_peer *peer,
     }
     peer->player_id = pid;
     peer->team_id = team;
+    peer->weapon = p[S_WEAPON];
 
     if ((int16_t)(hits - peer->hits) > 0) {
         uint8_t msg[5] = { p[S_SHOOTER], pid, p[S_DAMAGE], p[S_HEALTH], 0 };
@@ -1081,6 +1246,7 @@ void mesh_core_rx(struct mesh_core *m, uint32_t now,
     case MESH_PLAYER_STATE:
         if (m->phase == MESH_MATCH) {
             on_state(m, peer, p);
+            check_limits(m, now);
         } else if (m->phase == MESH_ENDED &&
                    reached(now, m->last_end_reply + 2000)) {
             /* Someone missed the end of the match. */
@@ -1094,6 +1260,7 @@ void mesh_core_rx(struct mesh_core *m, uint32_t now,
             m->plat->game_end(m->ctx, p[0], p[1]);
             phone_emit(m, MESH_GAME_END, 0, p, 2);
             session_reset(m);
+            keep_result(m, p[0], p[1]);
         }
         break;
 
@@ -1139,6 +1306,10 @@ static void run_timers(struct mesh_core *m, uint32_t now)
     if (timer_due(m, MESH_T_FOLLOW, now)) {
         send_state(m, now);
         timer_off(m, MESH_T_FOLLOW);
+    }
+    if (timer_due(m, MESH_T_CLOCK, now)) {
+        timer_set(m, MESH_T_CLOCK, now + MESH_CLOCK_MS);
+        check_limits(m, now);
     }
     if (timer_due(m, MESH_T_END, now)) {
         if (m->end_left > 0) {

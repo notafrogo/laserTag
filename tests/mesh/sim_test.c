@@ -51,6 +51,8 @@ struct node {
     uint8_t cfg[MESH_BLOB_MAX];
     uint16_t cfg_len;
     int     ended;
+    uint8_t end_reason;
+    uint8_t end_team;
     int     kills_confirmed;
 
     /* What the phone was told, scored the way GameManager scores it. */
@@ -61,6 +63,8 @@ struct node {
     int     ph_starts;
     int     ph_hits;
     int     ph_ends;
+    uint8_t ph_end_reason;
+    uint8_t ph_end_team;
     int     ph_raw;
     uint8_t ph_last_hit[5];
     uint8_t ph_team[MESH_MAX_PID + 1];
@@ -221,6 +225,8 @@ static void plat_to_phone(void *ctx, const uint8_t *msg, uint16_t len)
     }
     case MESH_GAME_END:
         n->ph_ends++;
+        n->ph_end_reason = p[0];
+        n->ph_end_team = p[1];
         break;
     }
 }
@@ -247,9 +253,12 @@ static void plat_start(void *ctx, const uint8_t *cfg, uint16_t len)
 
 static void plat_end(void *ctx, uint8_t reason, uint8_t team)
 {
-    (void)reason;
-    (void)team;
-    ((struct node *)ctx)->ended++;
+    struct node *n = ctx;
+
+    n->ended++;
+    n->end_reason = reason;
+    n->end_team = team;
+    n->st.alive = 0;
 }
 
 static void plat_kill(void *ctx, uint8_t victim)
@@ -772,6 +781,129 @@ static void test_late_end(void)
     CHECK(join->ended == 1);
 }
 
+static void test_weapon(void)
+{
+    printf("guns learn each other's weapon from the player state\n");
+    sim_reset(3, 31, 0.0);
+    form_match(60, 2000, 500);
+    struct node *host = &nodes[0];
+
+    CHECK(mesh_core_peer_weapon(&host->core, 2) == MESH_WEAPON_UNKNOWN ||
+          mesh_core_peer_weapon(&host->core, 2) == 0);
+    nodes[1].st.weapon = 2;
+    mesh_core_state_changed(&nodes[1].core, now_ms);
+    sim_run(1000);
+    CHECK(mesh_core_peer_weapon(&host->core, nodes[1].st.player_id) == 2);
+    CHECK(mesh_core_peer_weapon(&host->core, nodes[2].st.player_id) == 0);
+    CHECK(mesh_core_peer_weapon(&host->core, 9) == MESH_WEAPON_UNKNOWN);
+}
+
+/* Node 0 hosts. Teams alternate by join order: pids 1 and 3 are team 0. */
+static struct node *by_pid(uint8_t pid)
+{
+    for (int i = 0; i < n_nodes; i++) {
+        if (nodes[i].st.player_id == pid) {
+            return &nodes[i];
+        }
+    }
+    return NULL;
+}
+
+static int count_ends(uint8_t reason, uint8_t team)
+{
+    int ok = 0;
+
+    for (int i = 0; i < n_nodes; i++) {
+        ok += nodes[i].ended == 1 && nodes[i].end_reason == reason &&
+              nodes[i].end_team == team && nodes[i].ph_ends >= 1 &&
+              nodes[i].ph_end_reason == reason && nodes[i].ph_end_team == team;
+    }
+    return ok;
+}
+
+static void test_host_ends_match(void)
+{
+    printf("the host's gun ends the match at the score or time limit\n");
+
+    /* Score limit 3, at 10% loss. */
+    sim_reset(4, 41, 0.10);
+    form_match(60, 4000, 2000);
+    struct node *host = &nodes[0];
+    uint8_t team_of_host = host->st.team_id;
+    uint8_t victims[2], shooters[2];
+    int nv = 0, ns = 0;
+
+    for (int i = 0; i < n_nodes; i++) {
+        if (nodes[i].st.team_id == team_of_host && ns < 2) shooters[ns++] = nodes[i].st.player_id;
+        if (nodes[i].st.team_id != team_of_host && nv < 2) victims[nv++] = nodes[i].st.player_id;
+    }
+    CHECK(ns == 2 && nv == 2);
+    mesh_core_set_limits(&host->core, now_ms, 0, 3);
+    for (int k = 0; k < 3; k++) {
+        struct node *v = by_pid(victims[k % 2]);
+
+        CHECK(host->ended == 0);
+        hit(v, shooters[k % 2], 100);
+        sim_run(4000);
+        respawn(v);
+        sim_run(1000);
+    }
+    sim_run(4000);
+    printf("    score limit: %d of 4 guns and phones got the result\n",
+           count_ends(MESH_END_SCORE, team_of_host));
+    CHECK(count_ends(MESH_END_SCORE, team_of_host) == 4);
+    CHECK(host->core.phase == MESH_ENDED);
+
+    /* A phone that was away gets the result again. */
+    int before = nodes[2].ph_ends;
+    mesh_core_resend_result(&nodes[2].core);
+    CHECK(nodes[2].ph_ends == before + 1 && nodes[2].ph_end_team == team_of_host);
+
+    /* Time limit, one kill for the other team. */
+    sim_reset(4, 42, 0.0);
+    form_match(60, 4000, 2000);
+    host = &nodes[0];
+    team_of_host = host->st.team_id;
+    mesh_core_set_limits(&host->core, now_ms, 30, 0);
+    hit(host, by_pid(2)->st.team_id != team_of_host ? 2 : 3, 100);
+    sim_run(20000);
+    CHECK(host->ended == 0);
+    sim_run(15000);
+    uint8_t other = (uint8_t)(team_of_host ^ 1);
+    printf("    time limit: %d of 4 guns and phones got the result\n",
+           count_ends(MESH_END_TIME, other));
+    CHECK(count_ends(MESH_END_TIME, other) == 4);
+
+    /* Time limit with no kills: a draw. */
+    sim_reset(3, 43, 0.0);
+    form_match(60, 4000, 2000);
+    mesh_core_set_limits(&nodes[0].core, now_ms, 10, 5);
+    sim_run(12000);
+    CHECK(count_ends(MESH_END_TIME, MESH_NO_TEAM) == 3);
+
+    /* The host's phone ends it: the gun works out the winner for everyone. */
+    sim_reset(3, 44, 0.0);
+    form_match(60, 4000, 2000);
+    host = &nodes[0];
+    struct node *enemy = NULL;
+    for (int i = 1; i < n_nodes; i++) {
+        if (nodes[i].st.team_id != host->st.team_id) enemy = &nodes[i];
+    }
+    CHECK(enemy != NULL);
+    if (enemy) {
+        hit(enemy, host->st.player_id, 100);
+        sim_run(4000);
+    }
+    mesh_core_match_end(&host->core, now_ms, MESH_END_MANUAL, MESH_TEAM_AUTO);
+    sim_run(4000);
+    CHECK(host->ended == 0);    /* its own phone ended it */
+    for (int i = 1; i < n_nodes; i++) {
+        CHECK(nodes[i].ended == 1 && nodes[i].end_team == host->st.team_id &&
+              nodes[i].ph_end_team == host->st.team_id);
+    }
+    CHECK(host->ph_ends == 1 && host->ph_end_team == host->st.team_id);
+}
+
 static void test_malformed(void)
 {
     printf("garbage and cut-off frames are dropped\n");
@@ -967,6 +1099,8 @@ int main(void)
     test_shooter_restart();
     test_duplicates();
     test_late_end();
+    test_weapon();
+    test_host_ends_match();
     test_malformed();
     test_matches();
     test_part_time_listening();

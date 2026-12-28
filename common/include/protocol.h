@@ -26,6 +26,7 @@
 #define CMD_BROADCAST_LOBBY_JOIN  0x1D  /* payload: lobby_code[4] + player_id[1] + username[] */
 #define CMD_BROADCAST_LOBBY_STATE 0x1E  /* payload: lobby_code[4] + N×[pid,tid,nameLen,name] */
 #define CMD_EXIT_PAIRING          0x1F  /* no payload, no ack: stop pairing, trigger shoots again */
+#define CMD_SET_WEAPON            0x20  /* payload: weapon_id[1] (weapons.h), no ack. Until shroud detection exists */
 
 /* ===== Emitter -> Phone Opcodes (notify on TX) ===== */
 #define RSP_CONFIG_ACK          0x81
@@ -47,6 +48,7 @@
 #define RSP_PLAYER_ID           0x9C  /* payload: player_id[1] team_id[1], assigned by the lobby host */
 #define RSP_STATE_UPDATE        0xA0
 #define RSP_DEATH_NOTIFY        0xA1
+#define RSP_NEAR_MISS           0xA2  /* payload: shooter_id[1]. A shot just missed: play a whizz */
 
 /* ===== Emitter -> Vest Opcodes (write to vest Command RX) ===== */
 #define VEST_CMD_HIT_ACK        0x01
@@ -63,7 +65,7 @@
  * header, then the payload. The wire format is described in mesh_core.h. */
 #define MESH_COMPANY_ID         0xFFFF  /* same testing-only ID as the vest */
 #define MESH_KIND               'M'
-#define MESH_VERSION            2
+#define MESH_VERSION            3       /* 3: weapon in PLAYER_STATE */
 #define MESH_HDR_SIZE           19
 #define MESH_FRAME_MAX          120
 #define MESH_PAYLOAD_MAX        (MESH_FRAME_MAX - MESH_HDR_SIZE)
@@ -114,7 +116,8 @@ struct emitter_config {
 #define VEST_AD_KIND            'V'
 #define VEST_AD_SIZE            5
 
-/* A shot takes up to ~89 ms to send; anything faster loses shots. */
+/* A shot takes ~17 ms to send (gun-spec §4), so IR alone would allow ~40 ms.
+ * The app's floor is 100 ms; the solenoid and game balance set the limit. */
 #define MIN_FIRE_RATE_MS        100
 
 /* ===== Emitter State Machine =====
@@ -147,6 +150,12 @@ struct player_identity {
     char    username[MAX_USERNAME_LEN + 1];
 };
 
+/* ===== Vest -> emitter: one IR message =====
+ * The vest passes on every complete 16-bit message it hears, with no checks:
+ * packet_id[2] word[2] sensors[1] (bit per vest sensor). The gun checks the
+ * CRC, decides hit or near miss, and acks each packet_id. */
+#define VEST_IR_PAYLOAD_SIZE    5
+
 /* ===== Hit Dedup Ring Buffer Entry ===== */
 struct hit_dedup_entry {
     uint16_t packet_id;
@@ -154,15 +163,5 @@ struct hit_dedup_entry {
 };
 
 #define HIT_DEDUP_SIZE 16
-
-/* ===== Vest Hit TX Payload ===== */
-struct vest_hit_payload {
-    uint16_t packet_id;
-    uint8_t  shooter_id;
-    uint8_t  weapon_id;
-    uint8_t  team_id;
-} __attribute__((packed));
-
-#define VEST_HIT_PAYLOAD_SIZE 5
 
 #endif /* PROTOCOL_H */

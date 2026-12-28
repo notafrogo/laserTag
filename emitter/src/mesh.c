@@ -398,6 +398,32 @@ void mesh_match_end(uint8_t reason, uint8_t winning_team)
     WITH_CORE(mesh_core_match_end(&core, k_uptime_get_32(), reason, winning_team));
 }
 
+void mesh_set_limits(uint16_t time_limit_s, uint16_t score_limit)
+{
+    WITH_CORE(mesh_core_set_limits(&core, k_uptime_get_32(), time_limit_s, score_limit));
+}
+
+uint8_t mesh_peer_weapon(uint8_t player_id)
+{
+    k_mutex_lock(&core_lock, K_FOREVER);
+    uint8_t w = mesh_core_peer_weapon(&core, player_id);
+    k_mutex_unlock(&core_lock);
+    return w;
+}
+
+uint32_t mesh_game_id(void)
+{
+    k_mutex_lock(&core_lock, K_FOREVER);
+    uint32_t id = core.game_id;
+    k_mutex_unlock(&core_lock);
+    return id;
+}
+
+void mesh_resend_result(void)
+{
+    WITH_CORE(mesh_core_resend_result(&core));
+}
+
 void mesh_local_hit(uint8_t shooter_id, uint8_t damage)
 {
     WITH_CORE(mesh_core_local_hit(&core, k_uptime_get_32(), shooter_id, damage));

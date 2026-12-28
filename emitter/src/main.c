@@ -2,7 +2,7 @@
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/gpio.h>
-#include <zephyr/drivers/pwm.h>
+#include <zephyr/drivers/sensor.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/random/random.h>
 #include <zephyr/settings/settings.h>
@@ -18,7 +18,11 @@
 #include <stdio.h>
 
 #include "protocol.h"
-#include "ir_protocol.h"
+#include "gesture.h"
+#include "ir_code.h"
+#include "ir_hw.h"
+#include "shot_judge.h"
+#include "weapons.h"
 #include "ble_phone.h"
 #include "ble_vest.h"
 #include "game_state.h"
@@ -28,14 +32,12 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 /* ===== Hardware ===== */
 #define TRIGGER_NODE   DT_ALIAS(trigger_button)
-#define PWM_IR_LED_NODE DT_ALIAS(ir_pwm)
 #define STATUS_LED_NODE DT_ALIAS(led0)
+#define ACCEL_NODE     DT_ALIAS(accel0)
 
 static const struct gpio_dt_spec trigger = GPIO_DT_SPEC_GET(TRIGGER_NODE, gpios);
 static const struct gpio_dt_spec status_led = GPIO_DT_SPEC_GET(STATUS_LED_NODE, gpios);
-static const struct device *pwm_dev = DEVICE_DT_GET(PWM_IR_LED_NODE);
 static struct gpio_callback trigger_cb_data;
-#define IR_CARRIER_PERIOD_US 26
 
 /* ===== State ===== */
 static enum emitter_state current_state = EMITTER_IDLE;
@@ -43,6 +45,16 @@ static bool pairing;            /* trigger sends pairing frames instead of shots
 static uint16_t respawn_time_s; /* 0 = no automatic respawn */
 static bool id_from_host;       /* player ID came from a lobby host, not the phone */
 static bool training;           /* started by CMD_START: the player shoots their own vest */
+static uint8_t weapon_id = WEAPON_BASE; /* set by CMD_SET_WEAPON until shrouds are detected */
+static uint8_t shot_no;         /* 3 bits on the wire; the target tells shots apart by it */
+static uint16_t time_limit_s;   /* from the match config; the host's gun enforces them */
+static uint16_t score_limit;
+static bool outdoor;            /* match flag: every weapon one IR level up */
+/* Bolt weapons (weapons.h): open after a shot until a twist closes it. Only
+ * on guns whose accelerometer works, or they could never fire again. */
+static bool bolt_open;
+static bool have_gesture;
+static struct shot_judge judge;
 static struct bt_conn *phone_conn;
 static struct player_identity local_player;
 static char adv_name[11] = "LT-E-0000";
@@ -77,8 +89,10 @@ static bool trigger_ready = true;
 static uint16_t emitter_addr_lsbs;
 
 /* ===== Timers / Work Items ===== */
-static struct k_work ir_tx_work;
 static struct k_work_delayable pairing_tx_work;
+static struct k_work_delayable judge_work;
+static struct k_work ir_rx_work;
+static struct k_work gesture_work;
 static struct k_work_delayable trigger_work;
 static struct k_work_delayable reload_work;
 static struct k_work_delayable respawn_work;
@@ -88,19 +102,19 @@ static struct k_work_delayable adv_work;
 static struct k_timer led_timer;
 static int led_tick;
 
-/* Dedicated workqueue for IR TX: ir_tx_send blocks for ~30 ms per shot via
- * k_msleep loops. Running it on the system workqueue stalls every other
- * delayed work (trigger, reload, adv, mesh) for the duration of the burst.
- * Cooperative priority (-1, same as default system workqueue) so kernel
- * preemption doesn't jitter the IR pulse timing — the RX state machine
- * expects 500-2500us marks/spaces and a 10ms preemption tick would corrupt
- * the bit stream. With its own thread, the system workqueue still drains
- * during the k_msleep gaps.
- */
-#define IR_TX_STACK_SIZE 1024
-#define IR_TX_PRIORITY   (-1)
-K_THREAD_STACK_DEFINE(ir_tx_stack, IR_TX_STACK_SIZE);
-static struct k_work_q ir_tx_q;
+/* IR messages wait here for the system workqueue, which owns the game state:
+ * from the vest (Bluetooth receive thread) and from the gun's own sensors
+ * (interrupt). Sensor bits 0-3 are the gun's own, 4-7 the vest's. */
+struct ir_rx_item {
+    uint16_t word;
+    uint8_t  sensors;
+    bool     from_vest;
+    uint16_t packet_id;
+};
+K_MSGQ_DEFINE(ir_rx_q, sizeof(struct ir_rx_item), 16, 2);
+
+/* Tap and twist found by the accelerometer thread, for the system workqueue. */
+static atomic_t gesture_pending;
 
 /* Config persistence */
 static struct emitter_config saved_config;
@@ -171,8 +185,8 @@ static void apply_game_config(const uint8_t *data, uint16_t len)
 
     uint16_t pos = 0;
     /* uint8_t game_mode = data[pos]; */ pos += 1;
-    /* uint16_t time_limit = sys_get_le16(&data[pos]); */ pos += 2;
-    /* uint16_t score_limit = sys_get_le16(&data[pos]); */ pos += 2;
+    time_limit_s = sys_get_le16(&data[pos]); pos += 2;
+    score_limit = sys_get_le16(&data[pos]); pos += 2;
     /* uint16_t loc_interval = sys_get_le16(&data[pos]); */ pos += 2;
     respawn_time_s = sys_get_le16(&data[pos]); pos += 2;
     uint8_t n_teams   = data[pos++];
@@ -234,11 +248,23 @@ static void apply_game_config(const uint8_t *data, uint16_t len)
     pos = player_section;
 
     /* Emitter config (14 bytes) */
-    if (pos + EMITTER_CONFIG_SIZE <= len) {
-        struct emitter_config cfg;
-        parse_emitter_config_from_bytes(&data[pos], &cfg);
-        cfg.user_id = local_player.player_id;
-        game_state_set_config(&cfg);
+    outdoor = false;
+    if (pos + EMITTER_CONFIG_SIZE > len) {
+        return;
+    }
+    struct emitter_config cfg;
+    parse_emitter_config_from_bytes(&data[pos], &cfg);
+    cfg.user_id = local_player.player_id;
+    game_state_set_config(&cfg);
+    pos += EMITTER_CONFIG_SIZE;
+
+    /* Boundary: count[1] + count x 8 bytes. The gun doesn't use it. Then
+     * flags[1], bit 0 = outdoor; an older app leaves it out. */
+    if (pos < len) {
+        pos += 1 + data[pos] * 8;
+    }
+    if (pos < len) {
+        outdoor = (data[pos] & BIT(0)) != 0;
     }
 }
 
@@ -258,6 +284,9 @@ static void start_game_local(const uint8_t *cfg, uint16_t len)
     game_state_start_game();
     current_state = EMITTER_GAME_ACTIVE;
     training = false;
+    bolt_open = false;
+    judge_reset(&judge, local_player.player_id, false,
+                game_state_get_config()->friendly_fire != 0);
 
     pairing = false;
     k_work_cancel_delayable(&reload_work);
@@ -291,6 +320,7 @@ static void mesh_get_local_state(struct mesh_local_state *out)
     out->alive = (current_state == EMITTER_GAME_ACTIVE && game_state_is_alive()) ? 1 : 0;
     out->health = game_state_get_health();
     out->ammo_pct = pct > 100 ? 100 : (uint8_t)pct;
+    out->weapon = weapon_id;
     out->lat = current_lat;
     out->lon = current_lon;
 }
@@ -369,6 +399,7 @@ static void vest_sync_handler(struct k_work *work)
 
 static void respawn(void)
 {
+    bolt_open = false;
     k_work_cancel_delayable(&reload_work);
     game_state_respawn();
     current_state = EMITTER_GAME_ACTIVE;
@@ -410,6 +441,9 @@ static void phone_sync_handler(struct k_work *work)
     if (current_state == EMITTER_GAME_ACTIVE || current_state == EMITTER_DEAD) {
         phone_ack(RSP_START_ACK);
         send_state_update();
+    } else {
+        /* A phone that was locked or away when the match ended. */
+        mesh_resend_result();
     }
 }
 
@@ -418,7 +452,10 @@ static void on_phone_subscribed(void)
     k_work_reschedule(&phone_sync_work, K_MSEC(50));
 }
 
-/* ===== Vest Hit Callback ===== */
+/* ===== Hits =====
+ * IR messages from the vest and the gun's own sensors go through the judge
+ * (shot_judge.h), which decides hit or near miss. Damage depends on the
+ * shooter's weapon, which their gun reports over the mesh. */
 
 static bool hit_dedup_check(uint16_t packet_id)
 {
@@ -433,31 +470,23 @@ static bool hit_dedup_check(uint16_t packet_id)
     return false;
 }
 
-static void on_vest_hit(uint16_t packet_id, uint8_t shooter_id,
-                        uint8_t weapon_id, uint8_t team_id)
+static bool judge_is_teammate(void *ctx, uint8_t pid)
 {
-    if (current_state != EMITTER_GAME_ACTIVE && current_state != EMITTER_DEAD) {
+    ARG_UNUSED(ctx);
+    for (int i = 0; i < friendly_count; i++) {
+        if (friendly_ids[i] == pid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Damage to this player. Also used by CMD_DEBUG_HIT. */
+static void take_hit(uint8_t shooter_id, uint8_t damage)
+{
+    if (current_state != EMITTER_GAME_ACTIVE || damage == 0) {
         return;
     }
-
-    ble_vest_send_hit_ack(packet_id);
-
-    if (hit_dedup_check(packet_id)) {
-        return;
-    }
-
-    if (current_state != EMITTER_GAME_ACTIVE) {
-        return;
-    }
-
-    /* In a match, your own shot bouncing back into your vest doesn't count.
-     * It was acked above, so the vest stops resending it. */
-    if (!training && shooter_id == local_player.player_id) {
-        return;
-    }
-
-    const struct emitter_config *cfg = game_state_get_config();
-    uint8_t damage = cfg->damage;
 
     bool died = game_state_apply_hit(damage);
     send_state_update();
@@ -477,6 +506,114 @@ static void on_vest_hit(uint16_t packet_id, uint8_t shooter_id,
     mesh_local_hit(shooter_id, damage);
     if (died) {
         mesh_local_death(shooter_id);
+    }
+}
+
+static uint8_t shooter_damage(uint8_t shooter_id, bool graze)
+{
+    uint8_t w = training ? weapon_id : mesh_peer_weapon(shooter_id);
+
+    return weapon_damage(w, game_state_get_config()->damage, graze);
+}
+
+static void judge_result(const struct judge_result *r)
+{
+    switch (r->event) {
+    case JUDGE_HIT:
+        take_hit(r->shooter, shooter_damage(r->shooter, false));
+        break;
+    case JUDGE_LATE_HIT:
+        /* It already counted as a near miss: add the rest of the damage. */
+        take_hit(r->shooter, shooter_damage(r->shooter, false) -
+                             shooter_damage(r->shooter, true));
+        break;
+    case JUDGE_NEAR_MISS: {
+        uint8_t buf[2] = { RSP_NEAR_MISS, r->shooter };
+
+        phone_notify(buf, sizeof(buf));
+        take_hit(r->shooter, shooter_damage(r->shooter, true));
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void judge_work_handler(struct k_work *work)
+{
+    struct judge_result r;
+    uint32_t now = k_uptime_get_32();
+
+    ARG_UNUSED(work);
+    while (judge_poll(&judge, now, &r) != JUDGE_NONE) {
+        judge_result(&r);
+    }
+    uint32_t due = judge_next_due(&judge, now);
+
+    if (due - now < 1000) {
+        k_work_reschedule(&judge_work, K_MSEC(due - now));
+    }
+}
+
+static void handle_ir_word(uint16_t word, uint8_t sensors)
+{
+    struct ir_msg msg;
+    struct judge_result r;
+    uint16_t game_id = training ? 0 : ir_game_id(mesh_game_id());
+
+    if (current_state != EMITTER_GAME_ACTIVE) {
+        return;     /* not playing, or dead */
+    }
+    if (!ir_msg_unpack(word, game_id, &msg)) {
+        return;     /* another game, or corrupted */
+    }
+    judge_set_tag(&judge, ble_vest_is_connected());
+    if (judge_msg(&judge, k_uptime_get_32(), &msg, sensors, &r) != JUDGE_NONE) {
+        judge_result(&r);
+    }
+    judge_work_handler(NULL);
+}
+
+static void ir_rx_work_handler(struct k_work *work)
+{
+    struct ir_rx_item it;
+
+    ARG_UNUSED(work);
+    while (k_msgq_get(&ir_rx_q, &it, K_NO_WAIT) == 0) {
+        if (it.from_vest) {
+            /* The vest resends until acked; the ack may also be lost. */
+            ble_vest_send_hit_ack(it.packet_id);
+            if (hit_dedup_check(it.packet_id)) {
+                continue;
+            }
+        }
+        handle_ir_word(it.word, it.sensors);
+    }
+}
+
+/* Bluetooth receive thread. */
+static void on_vest_ir(uint16_t packet_id, uint16_t word, uint8_t sensors)
+{
+    struct ir_rx_item it = {
+        .word = word, .sensors = (uint8_t)(sensors << 4),
+        .from_vest = true, .packet_id = packet_id,
+    };
+
+    if (k_msgq_put(&ir_rx_q, &it, K_NO_WAIT) == 0) {
+        k_work_submit(&ir_rx_work);
+    }
+}
+
+/* Interrupt: one of the gun's own sensors heard a message. */
+static void on_own_ir(const struct ir_frame *f, uint8_t sensor)
+{
+    if (f->nbits != IR_MSG_BITS) {
+        return;     /* pairing frames are for vests */
+    }
+    struct ir_rx_item it = { .word = (uint16_t)f->word, .sensors = (uint8_t)(1u << sensor) };
+
+    if (k_msgq_put(&ir_rx_q, &it, K_NO_WAIT) == 0) {
+        k_work_submit(&ir_rx_work);
     }
 }
 
@@ -500,23 +637,140 @@ static void on_vest_disconnected(uint8_t reason)
     }
 }
 
-/* ===== IR TX Work ===== */
+/* ===== Tap and twist =====
+ * A thread reads the accelerometer 400 times a second and runs the detector
+ * (gesture.h); what it finds is handled on the system workqueue. Boards with
+ * no accel0 alias (the Pro Micro prototype) skip all of this. */
 
-static void ir_tx_work_handler(struct k_work *work)
+#define GESTURE_TAP_BIT     BIT(0)
+#define GESTURE_TWIST_BIT   BIT(1)
+
+static void start_reload(void);
+
+static void gesture_work_handler(struct k_work *work)
 {
-    ir_packet_t pkt = {
-        .player_id = local_player.player_id,
-        .weapon_id = 0x00,
-        .team_id   = local_player.team_id,
-    };
-    ir_tx_send(&pkt);
+    atomic_val_t got = atomic_clear(&gesture_pending);
+
+    ARG_UNUSED(work);
+    if (got & GESTURE_TAP_BIT) {
+        /* Full magazine, already reloading or dead: start_reload says no. */
+        start_reload();
+    }
+    if (got & GESTURE_TWIST_BIT) {
+        /* The second action. Sniper: work the bolt. Other weapons have none
+         * in a match yet; pickup mode will use it to change team colour. */
+        if (bolt_open && current_state == EMITTER_GAME_ACTIVE) {
+            bolt_open = false;
+            LOG_INF("Bolt worked");
+        }
+    }
 }
 
-/* Fires one pairing IR frame, then reschedules itself while the trigger
- * is still held in pairing mode. Runs on the cooperative IR workqueue
- * so the ~120 ms blocking TX doesn't stall the system workqueue and
- * keeps deterministic pulse timing.
- */
+#if DT_NODE_HAS_STATUS(ACCEL_NODE, okay)
+#define GESTURE_STACK_SIZE 1024
+#define GESTURE_PRIORITY   7
+
+static const struct device *const accel = DEVICE_DT_GET(ACCEL_NODE);
+static struct gesture gesture;
+static atomic_t kick_at;
+
+static void gesture_note_kick_now(void)
+{
+    atomic_set(&kick_at, (atomic_val_t)k_uptime_get_32() | 1);
+}
+
+static int16_t ms2_to_mg(const struct sensor_value *v)
+{
+    int64_t micro = (int64_t)v->val1 * 1000000 + v->val2;   /* µm/s² */
+
+    return (int16_t)CLAMP(micro / 9807, INT16_MIN, INT16_MAX);
+}
+
+static void gesture_thread(void *a, void *b, void *c)
+{
+    ARG_UNUSED(a);
+    ARG_UNUSED(b);
+    ARG_UNUSED(c);
+
+    struct sensor_value xyz[3];
+    int16_t mg[3];
+
+    gesture_init(&gesture, &gesture_default_cfg);
+    while (1) {
+        /* 400 Hz. The read itself takes well under 1 ms. */
+        k_sleep(K_USEC(1000000 / 400));
+        if (sensor_sample_fetch(accel) || sensor_channel_get(accel, SENSOR_CHAN_ACCEL_XYZ, xyz)) {
+            continue;
+        }
+        for (int i = 0; i < 3; i++) {
+            mg[i] = ms2_to_mg(&xyz[i]);
+        }
+
+        uint32_t now = k_uptime_get_32();
+        atomic_val_t kick = atomic_clear(&kick_at);
+
+        if (kick) {
+            gesture_note_kick(&gesture, (uint32_t)kick);
+        }
+        enum gesture_event ev = gesture_sample(&gesture, now, mg,
+                                               gpio_pin_get_dt(&trigger) == 1);
+
+        if (ev == GESTURE_TAP) {
+            atomic_or(&gesture_pending, GESTURE_TAP_BIT);
+            k_work_submit(&gesture_work);
+        } else if (ev == GESTURE_TWIST_LEFT || ev == GESTURE_TWIST_RIGHT) {
+            atomic_or(&gesture_pending, GESTURE_TWIST_BIT);
+            k_work_submit(&gesture_work);
+        }
+    }
+}
+
+K_THREAD_STACK_DEFINE(gesture_stack, GESTURE_STACK_SIZE);
+static struct k_thread gesture_tid;
+
+static void gesture_start(void)
+{
+    if (!device_is_ready(accel)) {
+        LOG_WRN("Accelerometer not ready: no tap or twist");
+        return;
+    }
+    k_thread_create(&gesture_tid, gesture_stack, K_THREAD_STACK_SIZEOF(gesture_stack),
+                    gesture_thread, NULL, NULL, NULL, GESTURE_PRIORITY, 0, K_NO_WAIT);
+    k_thread_name_set(&gesture_tid, "gesture");
+    have_gesture = true;
+}
+#else
+static void gesture_note_kick_now(void) {}
+static void gesture_start(void) {}
+#endif
+
+/* ===== IR send ===== */
+
+static struct ir_pulse tx_pulses[IR_PULSES_PER_SHOT];
+
+static void fire_shot(void)
+{
+    uint8_t pid = local_player.player_id ? local_player.player_id : 1;
+    uint16_t game_id = training ? 0 : ir_game_id(mesh_game_id());
+    size_t n;
+
+    if (ir_hw_tx_busy()) {
+        return;     /* the last shot is still going out (~17 ms) */
+    }
+    shot_no = (shot_no + 1) & 7;
+    bolt_open = have_gesture && weapon_get(weapon_id)->bolt;
+    n = ir_encode_shot(ir_hw_profile(), pid > IR_MAX_SHOOTER ? IR_MAX_SHOOTER : pid,
+                       shot_no, game_id, weapon_hit_level(weapon_id, outdoor && !training),
+                       tx_pulses, ARRAY_SIZE(tx_pulses));
+    if (n == 0 || ir_hw_tx_play(tx_pulses, n) != 0) {
+        LOG_WRN("Shot not sent");
+    }
+    /* The recoil would look like a tap. */
+    gesture_note_kick_now();
+}
+
+/* Sends one pairing message, then again every 40 ms while the trigger is held
+ * in pairing mode. */
 static void pairing_tx_work_handler(struct k_work *work)
 {
     if (!pairing) {
@@ -525,24 +779,19 @@ static void pairing_tx_work_handler(struct k_work *work)
     if (gpio_pin_get_dt(&trigger) != 1) {
         return;
     }
-    /* Once the BLE link to the vest is up, stop firing. The vest has
-     * already extracted the pairing identity (our MAC LSBs) from the IR
-     * frame it received before connecting; continuing to blast IR from
-     * this cooperative workqueue just contends with the system workqueue
-     * and BT host. The user is free to keep holding the trigger — we
-     * just don't need IR anymore once we have a link.
-     */
+    /* Once the BLE link to the vest is up, stop: the vest already has our
+     * address from the IR message it heard before connecting. */
     if (ble_vest_link_up()) {
         return;
     }
 
-    ir_pairing_packet_t pkt = {
-        .addr_lsbs = emitter_addr_lsbs,
-        .player_id = local_player.player_id,
-    };
-    ir_tx_send_pairing(&pkt);
+    size_t n = ir_encode(ir_hw_profile(), ir_pair_pack(emitter_addr_lsbs), IR_PAIR_BITS, 1,
+                         tx_pulses, ARRAY_SIZE(tx_pulses));
 
-    k_work_reschedule_for_queue(&ir_tx_q, &pairing_tx_work, K_NO_WAIT);
+    if (n > 0) {
+        ir_hw_tx_play(tx_pulses, n);
+    }
+    k_work_reschedule(&pairing_tx_work, K_MSEC(40));
 }
 
 /* Called by ble_vest once GATT discovery + subscription complete and
@@ -589,7 +838,7 @@ static void trigger_work_handler(struct k_work *work)
          * pairing mode. Submitting again while already pending is a
          * no-op, so repeated trigger-press IRQs are harmless.
          */
-        k_work_reschedule_for_queue(&ir_tx_q, &pairing_tx_work, K_NO_WAIT);
+        k_work_reschedule(&pairing_tx_work, K_NO_WAIT);
         return;
     }
 
@@ -605,6 +854,10 @@ static void trigger_work_handler(struct k_work *work)
         return;
     }
 
+    if (bolt_open) {
+        return;     /* twist to work the bolt first */
+    }
+
     const struct emitter_config *cfg = game_state_get_config();
     if (!cfg->full_auto && !trigger_ready) {
         return;
@@ -618,7 +871,7 @@ static void trigger_work_handler(struct k_work *work)
 
     trigger_ready = false;
     send_state_update();
-    k_work_submit_to_queue(&ir_tx_q, &ir_tx_work);
+    fire_shot();
 
     if (cfg->full_auto && game_state_get_mag_ammo() > 0) {
         k_work_reschedule(&trigger_work, K_MSEC(cfg->fire_rate_ms));
@@ -641,8 +894,17 @@ static void trigger_pressed_cb(const struct device *dev, struct gpio_callback *c
 
 /* ===== Reload ===== */
 
+static void start_reload(void)
+{
+    if (current_state == EMITTER_GAME_ACTIVE && game_state_start_reload()) {
+        k_work_reschedule(&reload_work, K_MSEC(game_state_get_config()->reload_speed_ms));
+        send_state_update();
+    }
+}
+
 static void reload_work_handler(struct k_work *work)
 {
+    bolt_open = false;      /* reloading chambers a round */
     game_state_complete_reload();
     send_state_update();
 }
@@ -678,6 +940,8 @@ static void on_phone_rx(const uint8_t *data, uint16_t len)
         k_work_cancel_delayable(&respawn_work);
         game_state_start_game();
         current_state = EMITTER_GAME_ACTIVE;
+        bolt_open = false;
+        judge_reset(&judge, local_player.player_id, true, false);
         k_work_reschedule(&vest_sync_work, K_NO_WAIT);
 
         phone_ack(RSP_START_ACK);
@@ -694,10 +958,9 @@ static void on_phone_rx(const uint8_t *data, uint16_t len)
         break;
 
     case CMD_GAME_OVER:
-        /* The host's gun tells every other gun; anyone else just leaves. The
-         * phone doesn't say why the match ended, so report "manual" and no
-         * winner: each phone works out the result from the scores. */
-        mesh_match_end(2, 0xFF);
+        /* The host's gun tells every other gun, with the winner it works out
+         * from the scores; anyone else just leaves. */
+        mesh_match_end(MESH_END_MANUAL, MESH_TEAM_AUTO);
         stop_game_local();
         phone_ack(RSP_GAME_OVER_ACK);
         break;
@@ -765,6 +1028,8 @@ static void on_phone_rx(const uint8_t *data, uint16_t len)
         if (len > 1) {
             start_game_local(&data[1], len - 1);
             mesh_match_start(game_config_raw, game_config_raw_len);
+            /* This gun now ends the match at the limits, for everyone. */
+            mesh_set_limits(time_limit_s, score_limit);
             phone_ack(RSP_GAME_CFG_ACK);
         }
         break;
@@ -849,11 +1114,14 @@ static void on_phone_rx(const uint8_t *data, uint16_t len)
         break;
 
     case CMD_RELOAD:
-        if (current_state == EMITTER_GAME_ACTIVE) {
-            const struct emitter_config *cfg = game_state_get_config();
-            if (game_state_start_reload()) {
-                k_work_reschedule(&reload_work, K_MSEC(cfg->reload_speed_ms));
-            }
+        start_reload();
+        break;
+
+    case CMD_SET_WEAPON:
+        if (len >= 2 && data[1] < WEAPON_COUNT) {
+            weapon_id = data[1];
+            bolt_open = false;
+            mesh_state_changed();   /* targets need it before the next shot lands */
         }
         break;
 
@@ -882,14 +1150,14 @@ static void on_phone_rx(const uint8_t *data, uint16_t len)
         if (game_state_is_reloading()) {
             break;
         }
-        if (game_state_get_mag_ammo() == 0) {
+        if (game_state_get_mag_ammo() == 0 || bolt_open) {
             break;
         }
         if (!game_state_try_fire(k_uptime_get())) {
             break;
         }
         send_state_update();
-        k_work_submit_to_queue(&ir_tx_q, &ir_tx_work);
+        fire_shot();
         break;
 
     case CMD_DEBUG_HIT:
@@ -903,7 +1171,8 @@ static void on_phone_rx(const uint8_t *data, uint16_t len)
             uint8_t shooter_id = (len > 1) ? data[1] : 0xFF;
             uint16_t fake_packet_id = (uint16_t)k_uptime_get();
             PLOG_INF("Debug hit from shooter=%u", shooter_id);
-            on_vest_hit(fake_packet_id, shooter_id, 0, 0);
+            ARG_UNUSED(fake_packet_id);
+            take_hit(shooter_id, game_state_get_config()->damage);
         }
         break;
     }
@@ -1069,13 +1338,10 @@ int main(void)
     gpio_add_callback(trigger.port, &trigger_cb_data);
     gpio_pin_configure_dt(&status_led, GPIO_OUTPUT_INACTIVE);
 
-    /* Dedicated IR TX workqueue (ir_tx_send blocks ~30 ms per shot) */
-    k_work_queue_init(&ir_tx_q);
-    k_work_queue_start(&ir_tx_q, ir_tx_stack, K_THREAD_STACK_SIZEOF(ir_tx_stack),
-                       IR_TX_PRIORITY, NULL);
-
     /* Work items */
-    k_work_init(&ir_tx_work, ir_tx_work_handler);
+    k_work_init_delayable(&judge_work, judge_work_handler);
+    k_work_init(&ir_rx_work, ir_rx_work_handler);
+    k_work_init(&gesture_work, gesture_work_handler);
     k_work_init_delayable(&pairing_tx_work, pairing_tx_work_handler);
     k_work_init_delayable(&trigger_work, trigger_work_handler);
     k_work_init_delayable(&reload_work, reload_work_handler);
@@ -1088,8 +1354,13 @@ int main(void)
     k_timer_init(&led_timer, led_timer_handler, NULL);
     k_timer_start(&led_timer, K_MSEC(100), K_MSEC(100));
 
-    /* IR transmitter */
-    ir_tx_init(pwm_dev, IR_CARRIER_PERIOD_US);
+    /* IR: the LED, and the gun's own sensors if the board has them */
+    judge_init(&judge, judge_is_teammate, NULL);
+    ir_hw_tx_init();
+    if (ir_hw_sensor_count() > 0) {
+        ir_hw_rx_init(on_own_ir);
+    }
+    gesture_start();
 
     /* Game state */
     game_state_init();
@@ -1098,7 +1369,7 @@ int main(void)
     mesh_init(&mesh_callbacks);
 
     /* Vest BLE central */
-    ble_vest_init(on_vest_hit, on_vest_connected, on_vest_disconnected,
+    ble_vest_init(on_vest_ir, on_vest_connected, on_vest_disconnected,
                   on_vest_gatt_ready);
 
     /* Settings */

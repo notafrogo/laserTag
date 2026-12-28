@@ -1,7 +1,15 @@
 / {
     aliases {
-        ir-pwm = &pwm0;
         trigger-button = &trigger_button;
+    };
+
+    /* IR (common/include/ir_hw.h). The prototype has one LED driven from
+     * P1.04 and no IR sensor of its own; 38 kHz matches the vest's VS1838B.
+     * Rev A: four level pins, three TSDP34356 sensors, 57600. */
+    zephyr,user {
+        ir-pwm = <&pwm1>;
+        ir-led-gpios = <&gpio1 4 GPIO_ACTIVE_HIGH>;
+        ir-carrier-hz = <38000>;
     };
 
     gpio_keys {
@@ -38,29 +46,14 @@
     status = "disabled";
 };
 
+/* The board file binds pwm0 to the P0.15 LED; the status LED is plain GPIO,
+ * so release it (see the receiver overlay for why). */
 &pwm0 {
-    status = "okay";
-    pinctrl-0 = <&pwm0_default>;
-    pinctrl-1 = <&pwm_sleep>;
-    pinctrl-names = "default", "sleep";
+    status = "disabled";
 };
 
-&pinctrl {
-    pwm0_default: pwm0_default {
-        group1 {
-            /* IR LED on P1.04. H0H1 high drive (~5 mA, vs ~0.5 mA standard)
-             * so the pin can source enough current for a direct-driven IR LED
-             * or hard-saturate the switching transistor.
-             */
-            psels = <NRF_PSEL(PWM_OUT0, 1, 4)>;
-            nordic,drive-mode = <NRF_DRIVE_H0H1>;
-        };
-    };
-
-    pwm_sleep: pwm_sleep {
-        group1 {
-            psels = <NRF_PSEL(PWM_OUT0, 1, 4)>;
-            low-power-enable;
-        };
-    };
+/* Driven by ir_hw.c through nrfx, which sets the pin to high drive itself.
+ * Must stay disabled so Zephyr's PWM driver doesn't claim it. */
+&pwm1 {
+    status = "disabled";
 };

@@ -50,6 +50,14 @@ void mesh_leave(void);
 void mesh_match_start(const uint8_t *cfg, uint16_t len);    /* host */
 /* The host tells every gun; any other gun just leaves the match. */
 void mesh_match_end(uint8_t reason, uint8_t winning_team);
+/* Host: end the match by itself at these limits (0 = none). */
+void mesh_set_limits(uint16_t time_limit_s, uint16_t score_limit);
+/* Another player's weapon, or MESH_WEAPON_UNKNOWN. */
+uint8_t mesh_peer_weapon(uint8_t player_id);
+/* The lobby code of this gun's game, 0 if none. */
+uint32_t mesh_game_id(void);
+/* Tell the phone the last match result again (after it reconnects). */
+void mesh_resend_result(void);
 void mesh_local_hit(uint8_t shooter_id, uint8_t damage);
 void mesh_local_death(uint8_t killer_id);
 /* Health or alive changed (for example a respawn): report it now. */

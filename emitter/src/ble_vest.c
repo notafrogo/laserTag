@@ -68,21 +68,15 @@ static uint8_t hit_notify_cb(struct bt_conn *conn,
                              struct bt_gatt_subscribe_params *params,
                              const void *data, uint16_t length)
 {
-    if (!data || length < VEST_HIT_PAYLOAD_SIZE) {
+    if (!data || length < VEST_IR_PAYLOAD_SIZE) {
         return BT_GATT_ITER_CONTINUE;
     }
 
     const uint8_t *d = data;
-    uint16_t packet_id = sys_get_le16(&d[0]);
-    uint8_t shooter_id = d[2];
-    uint8_t weapon_id  = d[3];
-    uint8_t team_id    = d[4];
 
-    PLOG_INF("Vest hit RX: pkt=0x%04x shooter=%d weapon=%d team=%d",
-             packet_id, shooter_id, weapon_id, team_id);
-
+    /* Bluetooth receive thread: the callback only queues it. */
     if (hit_cb) {
-        hit_cb(packet_id, shooter_id, weapon_id, team_id);
+        hit_cb(sys_get_le16(&d[0]), sys_get_le16(&d[2]), d[4]);
     }
     return BT_GATT_ITER_CONTINUE;
 }

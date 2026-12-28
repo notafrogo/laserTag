@@ -2,10 +2,19 @@
 
 nRF52840 Zephyr firmware for a laser-tag system. Two binaries:
 
-- `emitter/` — the gun (`LT-E-XXXX`). BLE peripheral to the phone, BLE central to the vest, 38 kHz IR transmitter, Coded PHY mesh node. Owns all game state.
-- `reciever/` (sic) — the vest (`LT-V-XXXX`). BLE peripheral to the emitter, VS1838B IR receiver.
-- `common/` — phone and vest protocol (`protocol.h`), the mesh protocol (`mesh_core.[ch]`, plain C with no Zephyr calls), IR encode/decode (`ir_protocol.[ch]`).
+- `emitter/` — the gun (`LT-E-XXXX`). BLE peripheral to the phone, BLE central to the vest, IR transmitter, Coded PHY mesh node. Owns all game state and decides every hit.
+- `reciever/` (sic) — the vest (`LT-V-XXXX`). BLE peripheral to the emitter, VS1838B IR receiver. Passes every IR message it hears to the gun and decides nothing.
+- `common/` — plain C with no Zephyr calls, except `ir_hw.c`:
+  - `protocol.h`: phone and vest protocol
+  - `mesh_core.[ch]`: the mesh protocol
+  - `ir_code.[ch]`: the 16-bit IR message, encode and decode (pcb/gun-spec.md §4)
+  - `shot_judge.[ch]`: hit or near miss, from the messages of one shot
+  - `weapons.h`: weapon table; `gesture.[ch]`: tap to reload and twist, from the accelerometer
+  - `ir_hw.[ch]`: IR on the chip, with nrfx (PWM + EasyDMA to send, GPIOTE + PPI + TIMER to time pulses). Pins come from the overlay's `zephyr,user` node; see the header
 - `tests/mesh/` — runs `mesh_core.c` on the Mac with simulated guns: `make -C tests/mesh`.
+- `tests/ir/` — IR message, judge, tap/twist, and `ir_hw.c` against stand-in nrfx functions: `make -C tests/ir`.
+- `tests/compile/check.sh` — compiles the gun, vest, IR layer and bench program against stand-in Zephyr headers (`stubs/`). Not a build; run it after any Zephyr-side change. Add a declaration to `stubs/` when new code uses one.
+- `bench/ir_bench/` — test program for pcb/ir-bench-test.md. Shell commands, both send and listen.
 
 The iOS app is a separate git repo, checked out at `../IOS/`, with its own `CLAUDE.md`.
 
@@ -66,7 +75,7 @@ The frame format and rules are at the top of `common/include/mesh_core.h`. `emit
 
 The Pro Micro regulator is borderline with two BLE connections, the mesh scanner and the IR LED all active. Symptoms are gradual rail droop, missed supervision packets and drops mid-pairing. Keep these mitigations:
 
-- `pwm0` is disabled in the receiver overlay (the board file binds it to the P0.15 LED).
+- `pwm0` is disabled in both overlays (the board file binds it to the P0.15 LED). The IR uses `pwm1` (gun) and `timer2` (vest), which must stay disabled in devicetree because `ir_hw.c` drives them through nrfx.
 - IR pairing frames stop as soon as `ble_vest_link_up()` is true.
 - The mesh scanner stays paused from vest connect until `on_vest_gatt_ready`.
 
@@ -76,4 +85,6 @@ Test on hardware before pushing anything that adds concurrent activity: more not
 
 - The multiplayer lobby/join/start flow has never run on hardware. Mesh v2 (2026-12-26) has only run in the simulator; `mesh.c` and `main.c` were compile-checked against stand-in headers, not built with the SDK.
 - With Nordic's SoftDevice Controller, check on the first two-gun test that a 120-byte mesh frame is received in one piece (see the note in `emitter/prj.conf`).
-- The `IR edges/sec` log and the every-32nd-advert `scan_recv` log are deliberate diagnostics. Leave them unless they get noisy in a real game.
+- The every-32nd-advert `scan_recv` log is a deliberate diagnostic. Leave it unless it gets noisy in a real game.
+- The IR rewrite (2026-12-28) has only run in `tests/ir`; the Zephyr side was compile-checked against stand-in headers, not built with the SDK. The prototype overlays use 38 kHz to match the VS1838B; whether that sensor accepts the short 10-cycle pulses is for the bench test. Gun and vest must be flashed together.
+- The host's gun ends the match at the time or score limit (`mesh_core_set_limits`) and sends the result to every gun and phone.

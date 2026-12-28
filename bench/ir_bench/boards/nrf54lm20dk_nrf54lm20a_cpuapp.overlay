@@ -1,0 +1,25 @@
+/* nRF54LM20 DK. Shell on the kit's USB serial port (the J-Link VCOM).
+ *
+ * LED driver gate on P1.13 (header D5). pwm22, because pwm20 drives the kit's
+ * LEDs and P1 pins only reach the 2x peripherals. One gate pin: change the
+ * sense resistor by hand between levels. For the board's four-branch driver,
+ * list four pins here and `level` picks the branch.
+ * Sensor output on P1.04 (header D4), 3.3 V, with the internal pull-up.
+ * TIMER21: the Bluetooth controller uses TIMER20. */
+/ {
+    zephyr,user {
+        ir-pwm = <&pwm22>;
+        ir-led-gpios = <&gpio1 13 GPIO_ACTIVE_HIGH>;
+        ir-timer = <&timer21>;
+        ir-sensor-gpios = <&gpio1 4 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+        ir-carrier-hz = <38000>;
+    };
+};
+
+&pwm22 {
+    status = "disabled";
+};
+
+&timer21 {
+    status = "disabled";
+};

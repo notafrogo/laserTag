@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.20.0)
+
+# Board overlays are picked up from boards/ by name.
+find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+project(ir_bench)
+
+add_subdirectory(../../common common)
+
+target_sources(app PRIVATE src/main.c)
+target_link_libraries(app PUBLIC common)

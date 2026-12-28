@@ -29,10 +29,10 @@
  *                   roster = N x { player_id[1] team[1] addr[6] name_len[1] name[] }
  *   GAME_START      fragment of the match config    (host, 1/s for 10 s, then every 5 s)
  *   PLAYER_STATE    player_id[1] team[1] flags[1] health[1] ammo_pct[1]
- *                   hits[2] last_shooter[1] last_damage[1] lat[4] lon[4]
+ *                   hits[2] last_shooter[1] last_damage[1] weapon[1] lat[4] lon[4]
  *                   n[1] n x { killer_id[1] deaths[1] }
  *                   (every gun in a match, ~every 3 s and at once on a change)
- *   GAME_END        reason[1] winning_team[1]       (host)
+ *   GAME_END        reason[1] winning_team[1]       (host; 0xFF = draw)
  *   RAW             opaque test bytes
  *
  *   fragment = rev[1] index[1] count[1] data[]. Every fragment but the last
@@ -46,6 +46,9 @@
  *   add the new counts to what it had reported before.
  * - The host gives each joiner a player ID, tied to the joiner's address and
  *   published in the roster. Until then a gun is known by its address.
+ * - The host's gun runs the match: it ends it when the time limit passes or
+ *   a team reaches the score limit, works out the winner from the counters,
+ *   and tells every gun and its own phone. Phones show that result.
  * - A gun relays frames of its own game, once, after a random wait, and
  *   cancels the relay if it hears another gun relay the frame first. The wait
  *   grows with the number of guns in earshot.
@@ -91,6 +94,14 @@
 #define MESH_PEER_FRESH_MS      10000
 #define MESH_OLD_BOOT_MS        5000    /* longer than any relay can take */
 #define MESH_FRAG_SLOT_MS       25      /* air time of one full fragment, plus the gap */
+#define MESH_CLOCK_MS           1000    /* host: how often it checks the limits */
+
+#define MESH_END_TIME           0
+#define MESH_END_SCORE          1
+#define MESH_END_MANUAL         2
+#define MESH_NO_TEAM            0xFF    /* a draw */
+#define MESH_TEAM_AUTO          0xFE    /* mesh_core_match_end: work it out */
+#define MESH_WEAPON_UNKNOWN     0xFF
 
 enum mesh_phase {
     MESH_IDLE,
@@ -109,6 +120,7 @@ struct mesh_local_state {
     uint8_t alive;
     uint8_t health;
     uint8_t ammo_pct;
+    uint8_t weapon;     /* weapons.h */
     int32_t lat;
     int32_t lon;
 };
@@ -125,7 +137,8 @@ struct mesh_platform {
     void (*player_assigned)(void *ctx, uint8_t player_id, uint8_t team_id);
     /* Joiner: the match config arrived; start playing. */
     void (*game_start)(void *ctx, const uint8_t *cfg, uint16_t len);
-    /* The host ended the match. */
+    /* The match is over: the host ended it, or this gun is the host and a
+     * limit was reached. Not called when this gun's own phone ended it. */
     void (*game_end)(void *ctx, uint8_t reason, uint8_t winning_team);
     /* An enemy reported that this gun's player killed them. */
     void (*kill_confirmed)(void *ctx, uint8_t victim_id);
@@ -158,6 +171,7 @@ enum {
     MESH_T_STATE,
     MESH_T_FOLLOW,
     MESH_T_END,
+    MESH_T_CLOCK,
     MESH_T_COUNT,
 };
 
@@ -187,6 +201,7 @@ struct mesh_peer {
     /* This match. */
     uint8_t  player_id;
     uint8_t  team_id;
+    uint8_t  weapon;
     bool     phone_dead;        /* the phone was last told this player is dead */
     bool     state_heard;
     uint16_t hits;
@@ -251,6 +266,15 @@ struct mesh_core {
     uint32_t last_state_tx;
     bool     state_sent;
 
+    /* Host: the limits from the match config. 0 = none. */
+    uint16_t time_limit_s;
+    uint16_t score_limit;
+    uint32_t match_started;
+
+    /* The last result, so a phone that was away can be told. */
+    bool     result_valid;
+    uint8_t  result[2];
+
     uint8_t  end_reason;
     uint8_t  end_team;
     uint8_t  end_left;
@@ -284,8 +308,20 @@ void mesh_core_leave(struct mesh_core *m);
 void mesh_core_match_start(struct mesh_core *m, uint32_t now,
                            const uint8_t *cfg, uint16_t len);     /* host */
 /* The host tells everyone; any other gun just leaves. */
+/* Host: tells every gun. `winning_team` may be MESH_TEAM_AUTO. A joiner just
+ * leaves the match. Called when this gun's phone ends the match. */
 void mesh_core_match_end(struct mesh_core *m, uint32_t now,
                          uint8_t reason, uint8_t winning_team);
+/* Host: the time limit in seconds and the score limit, 0 for none. */
+void mesh_core_set_limits(struct mesh_core *m, uint32_t now,
+                          uint16_t time_limit_s, uint16_t score_limit);
+uint16_t mesh_core_team_score(const struct mesh_core *m, uint8_t team);
+/* The team with the most points, or MESH_NO_TEAM on a tie. */
+uint8_t mesh_core_leading_team(const struct mesh_core *m);
+/* The weapon another player reported last, or MESH_WEAPON_UNKNOWN. */
+uint8_t mesh_core_peer_weapon(const struct mesh_core *m, uint8_t player_id);
+/* Hands the last match result to the phone again, if there is one. */
+void mesh_core_resend_result(struct mesh_core *m);
 void mesh_core_local_hit(struct mesh_core *m, uint32_t now,
                          uint8_t shooter_id, uint8_t damage);
 void mesh_core_local_death(struct mesh_core *m, uint32_t now, uint8_t killer_id);

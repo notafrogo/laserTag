@@ -17,17 +17,16 @@
 #include <stdio.h>
 
 #include "protocol.h"
-#include "ir_protocol.h"
+#include "ir_code.h"
+#include "ir_hw.h"
 #include "vest_ble.h"
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 /* ===== Hardware ===== */
-#define IR_SENSOR_NODE  DT_ALIAS(irsensor)
 #define STATUS_LED_NODE DT_ALIAS(led0)
 #define UNPAIR_BTN_NODE DT_ALIAS(unpair_button)
 
-static const struct gpio_dt_spec ir_pin = GPIO_DT_SPEC_GET(IR_SENSOR_NODE, gpios);
 static const struct gpio_dt_spec status_led = GPIO_DT_SPEC_GET(STATUS_LED_NODE, gpios);
 
 #if DT_NODE_HAS_STATUS(UNPAIR_BTN_NODE, okay)
@@ -53,7 +52,6 @@ static bool has_paired_addr;
  * expected_addr_lsbs in connected(). No GATT round-trip required.
  */
 static uint16_t expected_addr_lsbs;       /* IR-supplied low 2 bytes of emitter MAC */
-static uint8_t  pending_emitter_player_id;
 static bool     pair_pending;
 static struct k_work_delayable pair_pending_timeout_work;
 /* Advertising can't restart inside disconnected(): the only connection slot is
@@ -62,19 +60,26 @@ static struct k_work_delayable adv_work;
 #define ADV_RETRY_MS 250
 #define PAIR_PENDING_TIMEOUT_MS 30000     /* 30 s — plenty of time for emitter to connect */
 
-/* Friendly list */
-static uint8_t friendly_ids[MAX_PLAYERS];
-static uint8_t friendly_count;
-static bool friendly_fire_enabled;
 
-/* Hit retry state */
-static struct k_work_delayable hit_retry_work;
-static uint8_t pending_hit_buf[VEST_HIT_PAYLOAD_SIZE];
-static uint16_t pending_hit_pkt_id;
-static bool hit_pending;
-static uint8_t hit_retry_count;
+/* IR messages waiting for the gun's ack. A shot is three messages 1 ms
+ * apart, so several can be in flight at once. Each is resent every 50 ms,
+ * at most 10 times. */
+struct ir_out {
+    uint16_t packet_id;
+    uint16_t word;
+    uint8_t  sensors;
+    uint8_t  tries;     /* 0 = free slot */
+};
+#define IR_OUT_SLOTS          8
 #define HIT_RETRY_INTERVAL_MS 50
-#define HIT_RETRY_MAX_COUNT   10  /* 50ms * 10 = 500ms timeout */
+#define HIT_RETRY_MAX_COUNT   10
+static struct ir_out ir_out[IR_OUT_SLOTS];
+static uint16_t next_packet_id;
+static struct k_work_delayable hit_retry_work;
+static struct k_work ir_rx_work;
+/* Frames from the sensor interrupt, for the system workqueue. */
+struct ir_heard { uint32_t word; uint8_t nbits; uint8_t sensor; };
+K_MSGQ_DEFINE(ir_heard_q, sizeof(struct ir_heard), 16, 4);
 
 /* LED */
 static struct k_timer led_timer;
@@ -127,21 +132,6 @@ static void led_timer_handler(struct k_timer *timer_id)
     }
 }
 
-/* ===== Friendly Fire Check ===== */
-
-static bool is_friendly(uint8_t player_id)
-{
-    if (friendly_fire_enabled) {
-        return false;
-    }
-    for (int i = 0; i < friendly_count; i++) {
-        if (friendly_ids[i] == player_id) {
-            return true;
-        }
-    }
-    return false;
-}
-
 /* ===== IR Pairing ===== */
 
 static void pair_pending_timeout_handler(struct k_work *work)
@@ -167,7 +157,7 @@ static void pair_pending_timeout_handler(struct k_work *work)
  * ignore it — first IR wins. This prevents a neighboring emitter in
  * pairing mode from clobbering the binding we're about to commit.
  */
-static void on_ir_pairing(const ir_pairing_packet_t *pkt)
+static void on_ir_pairing(uint16_t addr_lsbs)
 {
     if (current_state != VEST_UNPAIRED) {
         LOG_INF("IR pairing ignored (state=%d) — vest believes it is already paired",
@@ -179,11 +169,9 @@ static void on_ir_pairing(const ir_pairing_packet_t *pkt)
         return;
     }
 
-    LOG_INF("IR pairing received: emitter_addr_lsbs=0x%04x emitter_pid=%d",
-            pkt->addr_lsbs, pkt->player_id);
+    LOG_INF("IR pairing received: emitter_addr_lsbs=0x%04x", addr_lsbs);
 
-    expected_addr_lsbs = pkt->addr_lsbs;
-    pending_emitter_player_id = pkt->player_id;
+    expected_addr_lsbs = addr_lsbs;
     pair_pending = true;
 
     /* Start advertising so the emitter can find us by name and connect.
@@ -194,71 +182,126 @@ static void on_ir_pairing(const ir_pairing_packet_t *pkt)
     k_work_reschedule(&pair_pending_timeout_work, K_MSEC(PAIR_PENDING_TIMEOUT_MS));
 }
 
-/* ===== Hit Retry ===== */
+/* ===== IR messages to the gun =====
+ * The vest makes no decisions: every complete message goes to the gun, which
+ * checks it against the game and decides hit or near miss (shot_judge.h). */
 
-static void send_hit_notification(void)
+static void ir_out_clear(void)
 {
-    if (!emitter_conn) {
-        hit_pending = false;
-        return;
-    }
-    vest_ble_notify_hit(emitter_conn, pending_hit_buf, VEST_HIT_PAYLOAD_SIZE);
+    memset(ir_out, 0, sizeof(ir_out));
+    k_work_cancel_delayable(&hit_retry_work);
+}
+
+static void ir_out_send(const struct ir_out *o)
+{
+    uint8_t buf[VEST_IR_PAYLOAD_SIZE];
+
+    sys_put_le16(o->packet_id, &buf[0]);
+    sys_put_le16(o->word, &buf[2]);
+    buf[4] = o->sensors;
+    vest_ble_notify_hit(emitter_conn, buf, sizeof(buf));
 }
 
 static void hit_retry_handler(struct k_work *work)
 {
-    if (!hit_pending) {
+    bool any = false;
+
+    ARG_UNUSED(work);
+    if (!emitter_conn) {
+        ir_out_clear();
         return;
     }
-    hit_retry_count++;
-    if (hit_retry_count >= HIT_RETRY_MAX_COUNT) {
-        LOG_WRN("Hit retry timeout, dropping pkt=0x%04x", pending_hit_pkt_id);
-        hit_pending = false;
-        return;
+    for (int i = 0; i < IR_OUT_SLOTS; i++) {
+        struct ir_out *o = &ir_out[i];
+
+        if (o->tries == 0) {
+            continue;
+        }
+        if (o->tries >= HIT_RETRY_MAX_COUNT) {
+            LOG_WRN("No ack for IR message pkt=0x%04x, dropped", o->packet_id);
+            o->tries = 0;
+            continue;
+        }
+        o->tries++;
+        ir_out_send(o);
+        any = true;
     }
-    send_hit_notification();
-    k_work_reschedule(&hit_retry_work, K_MSEC(HIT_RETRY_INTERVAL_MS));
+    if (any) {
+        k_work_reschedule(&hit_retry_work, K_MSEC(HIT_RETRY_INTERVAL_MS));
+    }
 }
 
-/* ===== IR Receive Callback ===== */
-
-static void on_ir_rx(const ir_packet_t *packet, bool crc_valid)
+static void ir_out_ack(uint16_t packet_id)
 {
-    if (!crc_valid) {
-        LOG_WRN("IR: CRC fail, dropped");
+    for (int i = 0; i < IR_OUT_SLOTS; i++) {
+        if (ir_out[i].tries && ir_out[i].packet_id == packet_id) {
+            ir_out[i].tries = 0;
+        }
+    }
+}
+
+static void forward_ir(uint16_t word, uint8_t sensors)
+{
+    struct ir_out *slot = NULL;
+
+    if (!emitter_conn || current_state != VEST_GAME_ACTIVE) {
         return;
     }
-
-    if (current_state != VEST_GAME_ACTIVE) {
+    for (int i = 0; i < IR_OUT_SLOTS; i++) {
+        if (ir_out[i].tries == 0) {
+            slot = &ir_out[i];
+            break;
+        }
+        /* The same message on two sensors: one entry, both bits. */
+        if (ir_out[i].word == word && ir_out[i].tries == 1) {
+            ir_out[i].sensors |= sensors;
+            return;
+        }
+    }
+    if (!slot) {
+        LOG_WRN("IR: too many messages waiting for acks, dropped");
         return;
     }
-
-    if (is_friendly(packet->player_id)) {
-        LOG_DBG("IR: friendly fire from %d, dropped", packet->player_id);
-        return;
+    /* Random start so a rebooted vest doesn't reuse IDs the gun remembers. */
+    if (next_packet_id == 0) {
+        next_packet_id = (uint16_t)(sys_rand32_get() | 1);
     }
-
-    if (hit_pending) {
-        LOG_WRN("IR: hit already pending, dropped");
-        return;
+    slot->packet_id = next_packet_id++;
+    slot->word = word;
+    slot->sensors = sensors;
+    slot->tries = 1;
+    ir_out_send(slot);
+    if (!k_work_delayable_is_pending(&hit_retry_work)) {
+        k_work_reschedule(&hit_retry_work, K_MSEC(HIT_RETRY_INTERVAL_MS));
     }
+}
 
-    uint16_t pkt_id = sys_rand32_get() & 0xFFFF;
-    pending_hit_pkt_id = pkt_id;
+static void ir_rx_work_handler(struct k_work *work)
+{
+    struct ir_heard h;
 
-    sys_put_le16(pkt_id, &pending_hit_buf[0]);
-    pending_hit_buf[2] = packet->player_id;
-    pending_hit_buf[3] = packet->weapon_id;
-    pending_hit_buf[4] = packet->team_id;
+    ARG_UNUSED(work);
+    while (k_msgq_get(&ir_heard_q, &h, K_NO_WAIT) == 0) {
+        if (h.nbits == IR_PAIR_BITS) {
+            uint16_t addr;
 
-    hit_pending = true;
-    hit_retry_count = 0;
+            if (ir_pair_unpack(h.word, &addr)) {
+                on_ir_pairing(addr);
+            }
+        } else if (h.nbits == IR_MSG_BITS) {
+            forward_ir((uint16_t)h.word, (uint8_t)BIT(h.sensor));
+        }
+    }
+}
 
-    LOG_INF("HIT from player %d (weapon=%d team=%d) pkt=0x%04x",
-            packet->player_id, packet->weapon_id, packet->team_id, pkt_id);
+/* Interrupt context. */
+static void on_ir_frame(const struct ir_frame *f, uint8_t sensor)
+{
+    struct ir_heard h = { .word = f->word, .nbits = f->nbits, .sensor = sensor };
 
-    send_hit_notification();
-    k_work_reschedule(&hit_retry_work, K_MSEC(HIT_RETRY_INTERVAL_MS));
+    if (k_msgq_put(&ir_heard_q, &h, K_NO_WAIT) == 0) {
+        k_work_submit(&ir_rx_work);
+    }
 }
 
 /* ===== Emitter Command Handler ===== */
@@ -272,35 +315,22 @@ static void on_emitter_cmd(const uint8_t *data, uint16_t len)
     switch (data[0]) {
     case VEST_CMD_HIT_ACK:
         if (len >= 3) {
-            uint16_t ack_pkt_id = sys_get_le16(&data[1]);
-            if (hit_pending && ack_pkt_id == pending_hit_pkt_id) {
-                hit_pending = false;
-                k_work_cancel_delayable(&hit_retry_work);
-                LOG_INF("Hit ACK received for pkt=0x%04x", ack_pkt_id);
-            }
+            ir_out_ack(sys_get_le16(&data[1]));
         }
         break;
 
     case VEST_CMD_FRIENDLY_LIST:
-        if (len >= 2) {
-            friendly_count = data[1];
-            if (friendly_count > MAX_PLAYERS) {
-                friendly_count = MAX_PLAYERS;
-            }
-            if (len >= 2 + friendly_count) {
-                memcpy(friendly_ids, &data[2], friendly_count);
-            }
-            if (current_state == VEST_PAIRED_IDLE) {
-                current_state = VEST_GAME_ACTIVE;
-            }
-            LOG_INF("Friendly list: %d players, state -> GAME_ACTIVE", friendly_count);
+        /* The gun now decides who is a teammate; this only means "a game
+         * started". */
+        if (current_state == VEST_PAIRED_IDLE) {
+            current_state = VEST_GAME_ACTIVE;
+            LOG_INF("Game started: passing IR messages to the gun");
         }
         break;
 
     case VEST_CMD_DEATH:
         current_state = VEST_DEAD;
-        hit_pending = false;
-        k_work_cancel_delayable(&hit_retry_work);
+        ir_out_clear();
         LOG_INF("DEATH: IR hits disabled");
         break;
 
@@ -310,10 +340,7 @@ static void on_emitter_cmd(const uint8_t *data, uint16_t len)
         break;
 
     case VEST_CMD_FRIENDLY_FIRE:
-        if (len >= 2) {
-            friendly_fire_enabled = data[1];
-            LOG_INF("Friendly fire: %s", friendly_fire_enabled ? "ON" : "OFF");
-        }
+        /* Decided by the gun. */
         break;
 
     case VEST_CMD_UNPAIR:
@@ -322,8 +349,7 @@ static void on_emitter_cmd(const uint8_t *data, uint16_t len)
         has_paired_addr = false;
         pair_pending = false;
         current_state = VEST_UNPAIRED;
-        friendly_count = 0;
-        hit_pending = false;
+        ir_out_clear();
         k_work_cancel_delayable(&pair_pending_timeout_work);
         if (emitter_conn) {
             bt_conn_disconnect(emitter_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
@@ -346,8 +372,7 @@ static void unpair_pressed_cb(const struct device *dev, struct gpio_callback *cb
     pair_pending = false;
     settings_delete("vest/emitter_addr");
     current_state = VEST_UNPAIRED;
-    friendly_count = 0;
-    hit_pending = false;
+    ir_out_clear();
     k_work_cancel_delayable(&pair_pending_timeout_work);
 
     if (emitter_conn) {
@@ -408,8 +433,7 @@ static void connected(struct bt_conn *conn, uint8_t err)
         current_state = VEST_PAIRED_IDLE;
         k_work_cancel_delayable(&pair_pending_timeout_work);
         emitter_conn = bt_conn_ref(conn);
-        LOG_INF("Paired via IR-supplied MAC: %s (emitter pid=%d)",
-                addr_str, pending_emitter_player_id);
+        LOG_INF("Paired via IR-supplied MAC: %s", addr_str);
         return;
     }
 
@@ -428,8 +452,7 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
         bt_conn_unref(emitter_conn);
         emitter_conn = NULL;
     }
-    hit_pending = false;
-    k_work_cancel_delayable(&hit_retry_work);
+    ir_out_clear();
 
     if (current_state == VEST_GAME_ACTIVE || current_state == VEST_DEAD) {
         current_state = VEST_PAIRED_IDLE;
@@ -589,6 +612,7 @@ int main(void)
 
     /* Hit retry work */
     k_work_init_delayable(&hit_retry_work, hit_retry_handler);
+    k_work_init(&ir_rx_work, ir_rx_work_handler);
 
     /* Pair-pending timeout (reverts to UNPAIRED if no matching emitter connects) */
     k_work_init_delayable(&pair_pending_timeout_work, pair_pending_timeout_handler);
@@ -612,11 +636,10 @@ int main(void)
     vest_ble_init(on_emitter_cmd);
 
     /* IR receiver */
-    if (ir_rx_init(&ir_pin, on_ir_rx) < 0) {
+    if (ir_hw_rx_init(on_ir_frame) < 0) {
         LOG_ERR("IR sensor init failed");
         return 0;
     }
-    ir_rx_set_pairing_cb(on_ir_pairing);
 
     /* Bluetooth */
     int err = bt_enable(bt_ready);
@@ -624,11 +647,6 @@ int main(void)
         LOG_ERR("BT enable failed (err %d)", err);
     }
 
-    /* Main loop: process IR decoder */
-    while (1) {
-        ir_rx_loop();
-        k_msleep(10);
-    }
-
+    /* Everything else runs from interrupts and work items. */
     return 0;
 }

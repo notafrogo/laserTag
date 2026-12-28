@@ -1,0 +1,8 @@
+/* Test 5 and later: the TSDP34356 / TSDP34156 sensors. Add to the build with
+ *   west build ... -- -DEXTRA_DTC_OVERLAY_FILE=57k6.overlay
+ * Flash it to both boards: sender and listener must use the same carrier. */
+/ {
+    zephyr,user {
+        ir-carrier-hz = <57600>;
+    };
+};

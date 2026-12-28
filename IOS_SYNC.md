@@ -73,6 +73,7 @@ _None._
 
 Newest first. For full notes on these entries, run `git show 5acc573:IOS_SYNC.md`.
 
+- 2026-12-28: firmware branch `mesh-v2` (IR rewrite) → iOS `041c512` — GAME_END carries the winning team in payload[1] (0xFF = draw) and the host's gun ends matches at the limits; the phone ends one itself only if no result arrives within 15 s. `CMD_SET_WEAPON` (0x20: weapon_id) with a lobby picker, resent when the gun reconnects. `RSP_NEAR_MISS` (0xA2: shooter_id) plays a whizz on the phone. The match config ends with a flags byte after the boundary, bit 0 = outdoor.
 - 2026-12-26: firmware branch `mesh-v2` → iOS `3b9a07f` — `RSP_PLAYER_ID` (0x9C: player_id, team_id) tells a joiner's phone the ID the host's gun assigned, before the first roster; the `player_id` in `CMD_BROADCAST_LOBBY_JOIN` is ignored. Forwarded `0x05` mesh messages keep their layout, but the scoreboard message is gone and player-state messages carry real kill counts. The gun refuses a match config over 237 bytes (no `RSP_GAME_CFG_ACK`).
 - 2026-12-26: firmware branch `mesh-v2` → iOS `3b9a07f` — the match config (`CMD_BROADCAST_GAME_CFG` and the forwarded `GAME_START`) now has name length 0 for every player, so the largest match is 203 bytes. The layout is unchanged; joiners take names from the lobby roster.
 - 2026-12-26: firmware branch `mesh-v2` → iOS `3b9a07f` — `CMD_EXIT_PAIRING` (0x1F, no payload, no ack); the gun respawns itself in a match and sends `RSP_RESPAWN_ACK`; when a phone subscribes, the gun re-sends vest status and, in a match, `RSP_START_ACK` + state.
